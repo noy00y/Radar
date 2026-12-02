@@ -29,6 +29,12 @@ Implemented filters (all normalised to be distortionless, w^H s = 1):
 * ``pc``: principal-components (eigencanceler) reduced-rank filter,
   w ∝ (I - U_k U_k^H) s, with the k dominant eigenvectors of the sample
   covariance.
+* ``nscm``: MVDR on the normalized sample covariance, R = (1/L) sum x x^H / (x^H x / D)
+  (rescaled to the sample-covariance trace so loading means the same thing). Each training
+  snapshot is divided by its own power before averaging, so a few very bright (spiky)
+  training cells cannot dominate the estimate. It is the standard estimator for
+  compound-Gaussian / K-distributed (spiky) clutter; in Gaussian clutter it costs a little
+  versus ``mvdr`` because the per-snapshot normalization adds estimation noise.
 * ``dpca``: displaced phase centre antenna (non-adaptive clutter cancellation).
   Channel pairs whose two-way phase centres coincide after ``lag`` pulses are
   subtracted, y = x[l+lag, rear] - x[l, front], which removes stationary clutter
@@ -276,6 +282,42 @@ class FullRankMVDR:
         return float(L * D**2 + D**3 / 3 + J * D**2)
 
 
+def normalized_sample_covariance(X: np.ndarray, allow_rank_deficient: bool = False) -> np.ndarray:
+    """NSCM from rows of X (L, D): mean of D x x^H / (x^H x), rescaled to the trace of the
+    ordinary sample covariance. Zero-power rows are dropped."""
+    X = np.asarray(X)
+    p = np.sum(np.abs(X) ** 2, axis=1)
+    keep = p > 0
+    if not np.any(keep):
+        raise InsufficientTrainingError("all training snapshots are zero")
+    X, p = X[keep], p[keep]
+    D = X.shape[1]
+    R = sample_covariance(X * np.sqrt(D / p)[:, None], allow_rank_deficient=allow_rank_deficient)  # trace D
+    return R * (np.mean(p) / D)
+
+
+@dataclass
+class NormalizedMVDR(FullRankMVDR):
+    """MVDR with the normalized sample covariance (robust to spiky / compound-Gaussian clutter)."""
+
+    name: str = "nscm"
+
+    def weights(self, training, S, nu_grid) -> WeightResult:
+        n, D = training.shape
+        if (2 * n if self.forward_backward else n) < D:
+            raise InsufficientTrainingError(f"{n} training snapshots < dimension D={D}: NSCM is singular")
+        R = normalized_sample_covariance(training, allow_rank_deficient=self.forward_backward)
+        if self.forward_backward:
+            R, n = forward_backward_average(R), 2 * n
+        diag = covariance_diagnostics(R, n)
+        level = loading_level(R, self.loading_mode, self.loading_value, diag.noise_floor, self.noise_level)
+        return WeightResult(mvdr_weights(R, S, level), {"loading": level, "condition_number": diag.condition_number,
+                                                        "effective_rank": diag.effective_rank, "dimension": D})
+
+    def complexity(self, D, L, J) -> float:
+        return float(L * D**2 + L * D + D**3 / 3 + J * D**2)
+
+
 @dataclass
 class AdjacentBinPostDoppler:
     """EFA / adjacent-bin post-Doppler STAP (reduced dimension Q*C per Doppler hypothesis)."""
@@ -498,12 +540,14 @@ def build_method(
     (required for loading_mode 'noise_relative'). ``platform_velocity_mps``: body-frame
     platform velocity (required for 'dpca')."""
     fb = bool(getattr(stap, "forward_backward", False))
-    if fb and name in ("mvdr", "efa", "pc"):
+    if fb and name in ("mvdr", "nscm", "efa", "pc"):
         check_persymmetric(model)
     if name == "nonadaptive":
         return NonAdaptive(model, stap.spatial_taper, stap.temporal_taper)
     if name == "mvdr":
         return FullRankMVDR(model, stap.loading_mode, stap.loading_value, noise_level, fb)
+    if name == "nscm":
+        return NormalizedMVDR(model, stap.loading_mode, stap.loading_value, noise_level, fb)
     if name == "efa":
         return AdjacentBinPostDoppler(
             model, stap.efa_num_bins, stap.temporal_taper, stap.loading_mode, stap.loading_value, noise_level,
@@ -519,7 +563,7 @@ def build_method(
     raise ValueError(f"unknown STAP method {name!r}")
 
 
-METHODS = ("nonadaptive", "mvdr", "efa", "pc", "dpca")
+METHODS = ("nonadaptive", "mvdr", "nscm", "efa", "pc", "dpca")
 
 
 def check_persymmetric(model: SpaceTimeModel, rtol: float = 1e-6) -> None:
@@ -642,7 +686,7 @@ def run_gmti(
     out = np.zeros((len(test_bins), J), complex)
     infos: list[dict] = []
     t_w = t_a = 0.0
-    if backend is not None and method.adaptive and method.name in ("mvdr", "pc", "efa"):
+    if backend is not None and method.adaptive and method.name in ("mvdr", "nscm", "pc", "efa"):
         from .batched import run_adaptive_batched
 
         trs = [select_training_bins(int(b), num_training, num_guard, valid_training) for b in test_bins]

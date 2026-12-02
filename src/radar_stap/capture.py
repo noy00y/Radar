@@ -299,7 +299,7 @@ def assess_capture_config(cc: CaptureConfig, allow_unverified_format: bool = Fal
     stap_missing = [] if s.enabled else ["stap.enabled"]
     stap_notes = ["platform velocity not needed by adaptive STAP; used for dpca and the predicted clutter ridge"] if s.enabled else []
     if s.enabled:
-        known = {"nonadaptive", "mvdr", "efa", "pc", "dpca"}
+        known = {"nonadaptive", "mvdr", "nscm", "efa", "pc", "dpca"}
         if not set(s.methods) <= known:
             stap_missing.append(f"stap.methods (unknown: {sorted(set(s.methods) - known)})")
         if "dpca" in s.methods and not (cc.platform_velocity_mps and any(cc.platform_velocity_mps)):
@@ -332,7 +332,7 @@ def assess_capture_config(cc: CaptureConfig, allow_unverified_format: bool = Fal
         if fmt.num_rx is not None and fmt.chirps_per_frame is not None and cc.tx_schedule:
             D = fmt.num_rx * fmt.chirps_per_frame
             samples = s.num_training * s.training_frames * (2 if s.forward_backward else 1)
-            for m in ("mvdr", "pc"):
+            for m in ("mvdr", "nscm", "pc"):
                 if m in s.methods and samples < D:
                     stap_notes.append(f"{m}: {samples} training samples < D={D}: covariance is singular "
                                       "(increase num_training or training_frames)")
@@ -795,7 +795,10 @@ def calibrate_capture(
     assess = assess_capture_config(cc, allow_unverified_format)
     if not assess.available("angle"):
         raise CaptureConfigError("calibration needs the decode/range/doppler/angle settings:\n" + assess.message())
-    cube, _ = load_capture_file(input_path, cc.adc_format, cc.allow_partial_final_frame, max_frames or cc.max_frames)
+    # Calibration recordings are shorter than the experiment recordings (e.g. 64 frames instead of
+    # the config's adc_format.num_frames): count the frames from the file size instead.
+    cal_fmt = type(cc.adc_format)(**{**cc.adc_format.as_dict(), "num_frames": None})
+    cube, _ = load_capture_file(input_path, cal_fmt, cc.allow_partial_final_frame, max_frames or cc.max_frames)
     radar = capture_radar_config(cc)
     proc_cfg = ProcessingConfig(**asdict(cc.processing))
     Y, raxis = range_fft(cube_to_cpis(cube), radar, proc_cfg)

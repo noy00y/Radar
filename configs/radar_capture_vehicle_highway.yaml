@@ -1,23 +1,36 @@
 # ---------------------------------------------------------------------------
 # Hardware capture configuration: TI IWR1843BOOST + DCA1000EVM
-# EXPERIMENT 2: vehicle_highway (side-looking STAP, 50-100 km/h)
+# EXPERIMENT 2: vehicle_highway (FORWARD-looking STAP, 50-100 km/h)
 #
-# Roof-mounted, side-looking. Array x-axis along travel, boresight perpendicular.
-# Moving platform -> stationary clutter forms a ridge v_r = -v_p sin(theta).
+# Dashboard-mounted, forward-looking. Boresight AHEAD along travel, RX row ACROSS the car.
+# A stationary ground point at array angle theta, depression phi has
+#   v_r = -v_p sqrt(cos^2 theta - sin^2 phi)  (~ -v_p cos theta beyond ~10 m):
+# fastest clutter (-v_p) straight ahead (0 deg), spreading toward 0 at wide angles, left/right
+# symmetric.
+#
+# MOUNT (as built for the 2026-11-24 captures bin0..bin11)
+#   radar on the dashboard, centred across the car, antenna 1.13 m above the road, boresight
+#   straight ahead (0 deg), tilted UP 0-3 deg (1.5 deg used below). Windshield directly in front
+#   of the antenna: a very strong return at < 1 m (outside the processed 8-115 m; no clipping
+#   measured in bin0..bin11) plus a two-way glass loss of a few dB on everything else.
+#   Beam (vertical ~ +-20 deg) spans ~21 deg above to ~18.5 deg below horizontal: road from
+#   ~3.4 m (1.13 / tan 18.5); vehicles ahead (body ~0.5-1.5 m) are within ~1.5 deg of boresight
+#   beyond 20 m (near the beam peak).
+#   Near-range clutter Doppler depends on range (depression asin(1.13 / R)): along boresight at
+#   27.8 m/s, -27.6 m/s at 8 m, -27.8 at 115 m (spread 0.1 Doppler bin over the processed window).
 #
 # REQUIREMENTS -> DESIGN (lambda = 3.896 mm, fs = 10 Msps complex)
-#   1. Clutter must not wrap at 100 km/h (27.8 m/s):
-#        beta = 4 v_p T_c / lambda <= 1  ->  T_c <= lambda / (4 v_p) = 35 us
-#        chosen T_c = 33.5 us -> v_max = 29.1 m/s (105 km/h)
-#        beta: 0.48 @ 50 km/h, 0.57 @ 60, 0.76 @ 80, 0.96 @ 100   (all <= 1: MET)
-#   2. Range: adjacent lanes, shoulder, barriers, roadside to ~110 m:
+#   1. Mainbeam clutter (at -v_p) must not wrap at 100 km/h (27.8 m/s):
+#        v_p <= v_max = lambda / (4 T_c)  ->  T_c <= 35 us
+#        chosen T_c = 33.5 us -> v_max = 29.1 m/s (105 km/h)   (MET for 50-100 km/h)
+#   2. Range: road ahead to ~110 m (lead vehicles, lanes ahead, barriers, signs):
 #        S = 11 MHz/us -> R_max = c fs / (2 S) = 136 m (90 % usable ~ 123 m)
-#        beat at 115 m = 8.4 MHz < 10 MHz; at 4 m = 0.29 MHz > 175 kHz HPF
+#        beat at 115 m = 8.4 MHz < 10 MHz; at 8 m = 0.59 MHz > 175 kHz HPF
 #   3. Range resolution (from the 33.5 us budget: 24 us of sampling):
 #        B = 11 MHz/us * 24 us = 264 MHz -> 0.57 m   (car = ~8 bins)
 #   4. STAP sample support with full-rank MVDR:
 #        L = 16 chirps -> D = 4 x 16 = 64 -> 2D = 128 training bins
-#        available: 4-115 m at 0.533 m/bin = ~208 bins   (MET)
+#        available: 8-115 m at 0.533 m/bin = ~201 bins   (MET)
 #   5. CPI frozen: 16 x 33.5 us = 0.54 ms; at 27.8 m/s the car moves 1.5 cm (MET)
 #
 # REQUIREMENTS THAT CANNOT ALL BE MET (trade-offs taken)
@@ -26,14 +39,19 @@
 #      -> Default L = 16 with all methods. Variant now possible: L = 32 (D = 128) with all
 #         methods using training_frames: 3 (128 x 3 = 384 samples > 256); at 50 Hz the scene
 #         shifts ~1 bin per frame, so 3 frames (40 ms) keep the clutter statistics stationary.
-#   b. Oncoming traffic: relative radial speed up to ~55 m/s (200 km/h closing). Needs
+#   b. Oncoming traffic: closing speed v_p + v_t up to ~55 m/s (200 km/h). Needs
 #      T_c <= 17.5 us -> ~9 us of sampling -> ~1.5 m resolution and no time for settling.
 #      -> Not met: oncoming cars WRAP (detected, wrong speed). STAP still separates them
-#         unless the wrapped speed lands on the clutter ridge at the same angle.
+#         unless the wrapped speed lands on the clutter at the same angle.
 #         Fix later with alternating chirp periods across frames (speed unwrapping).
 #   c. Multiple TX: 2-TX TDM doubles the per-channel period to 67 us -> v_max 14.5 m/s:
-#      clutter wraps (beta 1.9 at 100 km/h). -> TX1 only.
-#   d. Faster than ~105 km/h: clutter starts to wrap at wide angles (beam edges first).
+#      mainbeam clutter at -22 to -28 m/s wraps. -> TX1 only.
+#   d. Faster than ~105 km/h: mainbeam clutter (straight ahead) wraps first.
+#   e. Minimum detectable mover: ~one Doppler bin (3.6 m/s, 13 km/h) of the mover's OWN ground
+#      speed along the line of sight. All moving traffic ahead (including cars at your speed:
+#      they show ~0 m/s relative while the road shows -v_p) is separable; stopped vehicles and
+#      crossing traffic look like clutter.
+#   f. DPCA does NOT apply (needs motion along the array axis, i.e. side-looking).
 # ---------------------------------------------------------------------------
 
 # DEFAULT true: same DCA1000/LVDS/ADC format as the verified bench captures; re-check the
@@ -72,19 +90,24 @@ antenna:
   rx_positions: [[0, 0, 0], [1, 0, 0], [2, 0, 0], [3, 0, 0]]
   tx_positions: [[0, 0, 0]]        # Tx0 = TX1 on the silkscreen
 
-# DEFAULT null = identity (no correction); kept null so the stage report keeps warning.
-# Measure in the room/parking lot WITH THIS WAVEFORM (scripts/calibrate_capture.py) before driving.
+# Room corner-reflector calibration (car-regular waveform, 3.07 m), with the 24 deg geometric
+# tilt removed: residual channel phases 0/+15/+7/+2 deg, gains within +-1.2 dB. Verified on the
+# clean +45 deg pot capture (reads 44.6 deg). Valid for all three waveforms (centre frequencies
+# within 0.5 GHz). Same line in all three capture configs. Redo only if RX gain/HPF change.
 rx_calibration: [[0.880005, 0.0], [1.111025, -0.299494], [1.003105, -0.123091], [0.958239, -0.029133]]
-# DEFAULT 80 km/h (middle of the 50-100 km/h plan). Used for the predicted clutter ridge and
-# dpca only; adaptive STAP does not need it. Replace per run with the GPS mean speed.
-platform_velocity_mps: [22.2, 0.0, 0.0]
+# BODY frame (x = array axis, +x = RX4 side, y = boresight, z = up of the tilted board).
+# Driving straight ahead at v with boresight along travel and tilted UP 1.5 deg:
+#   v x [0, cos 1.5, -sin 1.5] = v x [0, 0.99966, -0.02618].
+# DEFAULT 100 km/h (27.78 m/s, as driven). Used only for the predicted clutter plots; adaptive STAP
+# does not need it. Per-frame ego speed is estimated from the data (radar_stap.frame_select).
+platform_velocity_mps: [0.0, 27.769, -0.727]
 
 processing:
   range_window: hann
   doppler_window: hann
   range_nfft: 256                  # 0.533 m bins
   doppler_nfft: 32                 # 2x zero-pad
-  range_min_m: 4.0                 # adjacent lane starts ~2-4 m from the radar
+  range_min_m: 8.0                 # forward-looking: below ~8 m the clutter Doppler changes fast with range (header)
   range_max_m: 115.0               # < 123 m usable IF limit
   beat_band: positive
   remove_dc: true
@@ -111,6 +134,7 @@ stap:
   precision: single
   gpu_batch_bins: 64
   # Sweep so movers anywhere in the beam are tested (one covariance per range bin, shared).
+  # +angle = RX4 side = car's LEFT if the board is upright (text readable from the front).
   look_angles_deg: [-45, -30, -15, 0, 15, 30, 45]
   training_censor_db: 15.0         # keep strong vehicles out of training (self-nulling)
   num_guard: 4
@@ -119,9 +143,8 @@ stap:
   num_doppler_hypotheses: 32
   spatial_taper: rect
   temporal_taper: hann
-  methods: [nonadaptive, mvdr, efa, pc]   # add dpca only for a run held at its matched speed (see below)
-  dpca_pulse_lag: 1                # DPCA matched speed = (lambda/2) / (2 lag T_c) = 29.1 m/s (105 km/h) for lag 1;
-                                   # lag 2 -> 14.5 m/s (52 km/h): hold that on cruise control for a DPCA run
+  methods: [nonadaptive, mvdr, efa, pc]   # no dpca: forward-looking
+  dpca_pulse_lag: 1                # unused (dpca needs a side-looking array)
   dpca_max_mismatch: 0.25
   efa_num_bins: 3
   pc_rank: null
@@ -129,69 +152,131 @@ stap:
   exclusion_halfwidth_bins: 4
   cfar_guard: 3
   cfar_training: 16
-  cfar_pfa: 1.0e-3
-  test_range_min_m: 6.0
+  cfar_pfa: 1.0e-5                 # ~188 test bins x 32 Doppler x 7 looks = 42k cells -> ~0.4 false alarms/frame
+  test_range_min_m: 10.0
   test_range_max_m: 110.0
 
 max_frames: 200                    # default processing subset (4 s); override with --max-frames
 allow_partial_final_frame: false
 notes: >
-  Side-looking highway STAP at 50-100 km/h, TX1 only, D = 64. Clutter ridge stays
-  unwrapped up to ~105 km/h. Oncoming traffic wraps in speed (accepted).
-  Run experiment 1 first to confirm mixer sign, angle sign and calibration.
+  Forward-looking highway STAP at 50-100 km/h, TX1 only, D = 64. Radar on the dashboard,
+  centred, antenna 1.13 m above the road, boresight straight ahead, tilted up 0-3 deg, behind
+  the windshield, RX row across the car. Fastest clutter (-v_p, straight ahead) stays
+  unwrapped up to ~105 km/h. Oncoming traffic wraps in speed (accepted). Run the car-regular
+  experiment first to check the mount, signs and calibration at low speed.
 
 studio:
   experiment: vehicle_highway
 
   scenario:
-    description: "Highway, 50-100 km/h, side-looking, other vehicles as targets"
+    description: "Highway, 50-100 km/h, forward-looking, vehicles ahead as targets"
     max_scene_range_m: 115.0
     max_target_speed_mps: 30.0
     platform_speed_max_mps: 27.8   # 100 km/h
 
-  static_config:
-    tx_enable: [true, false, false]
+  # Checklist for mmWave Studio 2.1.1, field by field (tab -> box -> field), in Studio's units.
+  # NOT read by the processing code. The values the code uses (waveform, adc_format, tx_schedule)
+  # are repeated in sensor_config and must match: tests/test_studio_checklist.py checks this.
+
+  static_config:                    # StaticConfig tab
+    # Basic Configuration -> Channel Config
+    tx_enable: [true, false, false] # Tx0 only (= TX1 on the board silkscreen)
     rx_enable: [true, true, true, true]
     cascading_mode: single_chip
-    rf_ldo_bypass_enable: true
-    pa_ldo_ip_disable: true
+    cascading_pinout_cfg: none      # all 6 boxes unchecked
+    # Basic Configuration -> ADC Config
+    adc_bits: 16
+    adc_full_scale_reduction: 0
+    adc_format: complex1x
+    iq_swap: i_first
+    # Advanced Configuration
+    rf_ldo_bypass_enable: false     # unchecked in Studio (was wrongly true here). Do not enable it.
+    pa_ldo_ip_disable: false        # unchecked in Studio (was wrongly true here)
     supply_ir_drop_percent: 0
     io_supply_v: 3.3
     lp_adc_mode: regular
-    adc_full_scale_reduction: 0
+    # Radar Miscellaneous Control
     per_chirp_phase_shifter: false
+    # Frequency Limits Configuration
     freq_limit_ghz: [77.0, 81.0]
+    # Cal Mon Frequency TX Power Limits Config (Tx0, Tx1, Tx2)
+    calmon_freq_limit_low_ghz: [77.0, 77.0, 77.0]
+    calmon_freq_limit_high_ghz: [81.0, 81.0, 81.0]
+    calmon_power_backoff_db: [0, 0, 0]
+    # RF Device Configuration
+    cpu_esm_ae_dir: bss_to_host
+    mon_ae_dir: bss_to_host
+    ae_dis_frame_start: false
+    ae_dis_frame_stop: false
+    bss_watchdog_timer: false
+    ae_crc: crc16
+    # then: RF Init
 
-  data_path:
-    interface: lvds
+  data_config:                      # DataConfig tab
+    # Data Path Configuration
+    data_path: lvds
     packet0: adc_only
     packet1: suppress
+    virtual_channel: [0, 0]
+    # Clock Configuration
     lane_clock: ddr
     data_rate_mbps: 600
-    lanes_enabled: [1, 2]
+    # LVDS Lane Configuration
+    lane_format: 0
+    lanes_enabled: [1, 2]           # Lane1 + Lane2; the DCA1000 must also be set to 2 lanes
     msb_first: true
     crc: false
+    packet_end_pulse: false
+    # CSI2 Lane Configuration and Test Pattern Generator: greyed out, not used
 
-  profile:
-    id: 0
-    rx_gain_db: 30
-    hpf1_corner_khz: 175
-    hpf2_corner_khz: 350
-
-  chirp:
-    profile_id: 0
-    start_idx: 0
-    end_idx: 0
-    tx_enable: [true, false, false]
-
-  frame:
-    start_chirp: 0
-    end_chirp: 0
-    num_loops: 16
-    period_s: 0.020                # 50 Hz: at 100 km/h the scene shifts 0.56 m (~1 bin) per frame
-    num_frames: 3000
-    trigger_select: software
-    # data rate: 16 x 4 RX x 240 x 4 B = 61 kB/frame -> 3.1 MB/s, trivial
+  sensor_config:                    # SensorConfig tab
+    profile:
+      id: 0
+      start_freq_ghz: 77.0
+      freq_slope_mhz_per_us: 11.0078   # exactly 228 Studio slope steps (0.0483 MHz/us): Studio should show 11.008
+      idle_time_us: 4.0
+      tx_start_time_us: 0.0
+      adc_start_time_us: 4.0
+      adc_samples: 240
+      sample_rate_ksps: 10000
+      ramp_end_time_us: 29.5
+      rx_gain_db: 30
+      rf_gain_target: 30dB
+      vco_select: VCO1
+      force_vco_select: false
+      retain_tx_cal_lut: false
+      retain_rx_cal_lut: false
+      hpf1_corner_khz: 175
+      hpf2_corner_khz: 350
+      tx_output_power_backoff_db: [0, 0, 0]
+      tx_phase_shifter_deg: [0.0, 0.0, 0.0]
+      bandwidth_mhz_shown: 324.73   # Studio shows slope x ramp end time here: check it
+    chirp:
+      profile_id: 0
+      start_chirp_for_cfg: 0
+      end_chirp_for_cfg: 0
+      start_freq_var_mhz: 0.0
+      freq_slope_var_mhz_per_us: 0.0
+      idle_time_var_us: 0.0
+      adc_start_var_us: 0.0
+      tx_enable: [true, false, false]   # TX0 only. UNCHECK TX1 (checked in the 2026-11-10 screenshot)
+    frame:
+      start_chirp_tx: 0
+      end_chirp_tx: 0
+      num_frames: 3000              # 64 for calibration captures
+      dummy_chirps_end: 0
+      trigger_select: software
+      test_source_enable: false
+      num_chirp_loops: 16
+      periodicity_ms: 20.0          # 50 Hz: at 100 km/h the scene shifts 0.56 m (~1 bin) per frame
+      trigger_delay_us: 0.0
+      # data rate: 16 x 4 RX x 240 x 4 B = 61 kB/frame -> 3.1 MB/s, trivial
+      # Lua: num_frames = 3000, periodicity_ms = 20 -> wait 60 s + 5 s
+    inter_rx_gain_phase:            # Inter Rx Gain Phase Freq Control Config
+      dig_gain_db: [0.0, 0.0, 0.0, 0.0]
+      dig_phase_shift_deg: [0.0, 0.0, 0.0, 0.0]   # keep 0: rx_calibration is applied in software
+      profile_index: 0
+    dynamic_power_save: {tx: true, rx: true, lo_dist: true}
 
   capture_card:
     device: DCA1000
@@ -211,12 +296,12 @@ studio:
 # ---------------------------------------------------------------------------
 # MOUNTING (highway speeds)
 # ---------------------------------------------------------------------------
-# - Do NOT use the 1.5 m pole at 100 km/h: wind load makes it vibrate, which smears the
-#   clutter ridge (and it is a safety risk). Use a rigid roof-rack crossbar mount,
-#   ~0.2-0.3 m above the roof (~1.8 m above the road), in a radar-transparent cover
-#   (calibrate with the cover on).
-# - Array x-axis along travel; platform_velocity +x assumes the RX4 end points FORWARD
-#   (facing the antennas with text upright, RX4 is on the right). Otherwise flip the sign.
-# - Boresight perpendicular to travel, tilted down ~5 deg toward the adjacent lanes.
+# - As built (bin0..bin11): on the dashboard, centred across the car, antenna 1.13 m above the
+#   road, boresight straight ahead, tilted UP 0-3 deg, windshield directly in front.
+#   RX1 -> RX4 row horizontal and ACROSS the car.
+# - Angle sign: +angle = RX4 side = car's LEFT with the board upright (text readable from the
+#   front); upside down -> car's right. Write down which.
+# - Windshield: strong return at < 1 m (outside 8-115 m); check decode full_scale_fraction == 0.
+#   bin0..bin11: no clipping.
 # - Log GPS speed (1-10 Hz) alongside the capture for the clutter-ridge check.
 # ---------------------------------------------------------------------------

@@ -1,0 +1,443 @@
+"""Car STAP lab: real dashboard captures + injected forward-looking road clutter + injected targets.
+
+    python scripts/car_stap_lab.py --config configs/radar_capture_vehicle_highway.yaml \
+        --inputs "outputs/highway/bin*_Raw_0.bin"
+
+EVERY frame of EVERY file is processed. The only frames left out are corrupt ones (a lost chirp,
+flagged per frame in the manifest, which is built automatically if missing); a clean frame next to
+a corrupt one is still tested and trains on its clean neighbours only. Frames are processed in
+chunks (--chunk-frames; memory and resume step only), each chunk with its own random clutter field,
+and the results of all chunks are merged exactly into one result per test condition.
+Backend auto = GPU (CuPy) for the clutter synthesis and every adaptive method incl. JDL.
+
+Why hybrid: the real road clutter in the dashboard captures is ~ -4 dB per element (noise
+limited), so STAP has nothing to cancel. The real recording supplies the real receiver noise,
+real cars and the board's real channel errors; known road clutter (for the dashboard mount and
+speed) and known targets are added on top, so the ground truth is exact.
+
+Per scenario (clean / impaired) the clutter is synthesised ONCE and then scaled (linear) to each
+requested CNR, measured in the snapshot domain over the TEST range (clutter / real power per
+element, the same definition evaluate() reports), so "CNR 30 dB" means exactly that.
+Scenarios: clean (smooth Gaussian road), impaired (patches, discretes, edge, vibration), spiky
+(clean + K-distributed texture of shape nu per resolution cell, one run per --spiky-nu; isolates
+the effect of spikiness). Every run records the measured spikiness of the injected clutter at
+the radar output (per-range-bin power 2nd moment; 1.0 = no spikes).
+JDL needs one Doppler hypothesis per chirp, so it is evaluated on its own (unpadded) Doppler grid. Targets sit at boresight at known radial speeds
+relative to the boresight clutter (delta_v), so Pd vs delta_v gives the minimum detectable velocity.
+Results: <output-dir>/<input stem>/results.json (written after every run, resumable) + truth +
+PNG plots.
+"""
+
+from __future__ import annotations
+
+import argparse
+import dataclasses
+import glob
+import json
+import math
+import sys
+import time
+from pathlib import Path
+
+import numpy as np
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "src"))
+
+from radar_stap.adc_loader import load_capture_file  # noqa: E402
+from radar_stap.angle_processing import direction_from_angles  # noqa: E402
+from radar_stap.capture import load_capture_config  # noqa: E402
+from radar_stap.frame_select import scan_file, to_json  # noqa: E402
+from radar_stap.inject import Impairments, inject  # noqa: E402
+from radar_stap.stap import build_method  # noqa: E402
+from radar_stap.stap_lab import (EvalAccumulator, JointDomainLocalized, capture_model, evaluate,  # noqa: E402
+                                 to_snapshots)
+
+# fake-car speeds relative to the road, in RANGE order (6 m apart). Range neighbours differ by >= 10 m/s
+# (~3 Doppler resolution cells) so no car sits in a neighbour's CA-CFAR window at the same speed
+# (which hid cars by up to 13 dB in the first version, sorted 1, 2, 3, 4, ...).
+DEFAULT_DELTAS = [1.0, 13.0, 2.0, 18.0, 3.0, -10.0, 4.0, -6.0, 6.0, -4.0, 9.0, -2.0]
+SIM_TARGET_KEYS = ("name", "snr_db", "range_m", "angle_deg", "height_m", "radial_velocity_mps")
+
+
+def ensure_manifest(path, files, config_path, cc) -> dict:
+    """Load the frame manifest; scan (and add) every input file that is not in it yet."""
+    p = Path(path)
+    man = json.loads(p.read_text()) if p.exists() else {"config": str(config_path), "rules": "see radar_stap.frame_select",
+                                                         "files": []}
+    have = {Path(f["file"]).name for f in man["files"]}
+    missing = [f for f in files if Path(f).name not in have]
+    for f in missing:
+        t0 = time.time()
+        man["files"].append(to_json(scan_file(f, cc, log=lambda *x: None)))
+        print(f"[manifest] scanned {Path(f).name} ({time.time() - t0:.0f} s)", flush=True)
+    if missing:
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(json.dumps(man))
+    return man
+
+
+def manifest_entry(manifest: dict, path) -> dict:
+    entry = next((f for f in manifest["files"] if Path(f["file"]).name == Path(path).name), None)
+    if entry is None:
+        raise SystemExit(f"{path} not in the manifest")
+    return entry
+
+
+def make_targets(rmin, rmax, snr_db, deltas, speed, height_m, radar_h, vmax, height_t=0.75):
+    """Boresight targets; radial velocity = boresight ground clutter at that range + delta (wrapped)."""
+    r = np.linspace(rmin + 2, rmax - 2, len(deltas))
+    out = []
+    for i, (ri, d) in enumerate(zip(r, deltas)):
+        v_clut = -speed * math.cos(math.asin(min(radar_h / ri, 1.0)))
+        v_true = v_clut + d
+        out.append({"name": f"t{i}", "snr_db": float(snr_db), "range_m": float(ri), "angle_deg": 0.0,
+                    "height_m": float(height_t), "radial_velocity_mps": float((v_true + vmax) % (2 * vmax) - vmax),
+                    "delta_v_mps": float(d), "clutter_v_mps": float(v_clut), "unwrapped_v_mps": float(v_true)})
+    return out
+
+
+def target_cells(snaps_t, W_na, targets, raxis, test_bins):
+    """(test-bin index, Doppler index) of each target, located on its own (known) component."""
+    tb = list(test_bins)
+    cells, info = [], []
+    for t in targets:
+        b0 = int(np.argmin(np.abs(raxis.range_m - t["range_m"])))
+        cand = [b for b in range(b0 - 1, b0 + 2) if b in tb]
+        if not cand:
+            continue
+        p = [np.mean(np.max(np.abs(snaps_t[:, b] @ W_na.conj()) ** 2, axis=-1)) for b in cand]
+        b = cand[int(np.argmax(p))]
+        jd = int(np.argmax(np.mean(np.abs(snaps_t[:, b] @ W_na.conj()) ** 2, axis=0)))
+        cells.append((tb.index(b), jd))
+        info.append({**{k: t[k] for k in ("name", "range_m", "radial_velocity_mps", "delta_v_mps")},
+                     "bin_range_m": float(raxis.range_m[b]), "doppler_index": jd})
+    return cells, info
+
+
+# Results format history. 2: circular MDV, CA-CFAR, training length / policy in the key; 3: CFAR at matched Pfa;
+# 4: fake cars interleaved in speed (no CFAR masking), +-2 Doppler resolution cells excluded around each
+# 5: EVERY non-corrupt frame of the file (chunked, merged), not a 10-frame window
+# 6: fake-car strength swept (--target-snr-db, one run per strength, in the key)
+# 7: clean policy learns from the data WITHOUT the fake cars (was: car range bins removed, sidelobes left);
+#    every frame of a chunk solved at once from running sums, scoring on the GPU
+RESULTS_SCHEMA = 7
+
+
+def run_key(scen: str, cnr: float, num_training: int, policy: str, snr: float | None = None) -> str:
+    s = "" if snr is None else f"_snr{snr:g}"
+    return f"{scen}_cnr{cnr:g}{s}_nt{num_training}_{policy}"
+
+
+def training_mask(valid: np.ndarray, cell_info: list, raxis, half_width: int = 2) -> np.ndarray:
+    """Copy of ``valid`` with the injected targets' range bins (+-half_width) removed from training."""
+    v = np.array(valid, bool)
+    for c in cell_info:
+        b = int(np.argmin(np.abs(raxis.range_m - c["bin_range_m"])))
+        v[max(b - half_width, 0):b + half_width + 1] = False
+    return v
+
+
+def resolve_car_backend(name: str):
+    """auto -> cupy if usable else numpy_batched (never silently the slow per-bin path)."""
+    from radar_stap.backend import BackendUnavailable
+    from radar_stap.batched import resolve_backend
+
+    if name == "auto":
+        try:
+            return resolve_backend("cupy")
+        except BackendUnavailable:
+            return resolve_backend("numpy_batched")
+    return resolve_backend(name)
+
+
+def spikiness(clutter_snaps: np.ndarray, test_bins, half_window: int = 10) -> dict:
+    """Spikiness of clutter at the radar output: per (frame, range bin) power, divided by a running
+    median over +-half_window bins (removes the slow range trend), then E[P^2]/E[P]^2 (1 = constant
+    power; Gaussian speckle with this array/beam reads ~1.1-1.2) and max/median."""
+    P = np.mean(np.abs(clutter_snaps) ** 2, axis=-1)  # (frames, bins)
+    tb = np.asarray(test_bins)
+    ref = np.stack([np.median(P[:, max(b - half_window, 0):b + half_window + 1], axis=1) for b in tb], axis=1)
+    x = (P[:, tb] / ref).ravel()
+    x = x / x.mean()
+    return {"power_moment": float(np.mean(x ** 2)), "max_over_median": float(x.max() / np.median(x)),
+            "top5pct_power_share": float(np.sort(x)[::-1][:max(1, x.size // 20)].sum() / x.sum())}
+
+
+def expand_scenarios(names, nus):
+    out = []
+    for n in names:
+        out += [(f"spiky_nu{v:g}", "spiky", float(v)) for v in nus] if n == "spiky" else [(n, n, None)]
+    return out
+
+
+def scenario_impairments(name: str, speed: float, a, nu: float | None = None) -> Impairments:
+    common = dict(platform_speed_mps=speed, platform_height_m=a.radar_height, depression_deg=-a.tilt_up_deg,
+                  range_min_m=5.0, range_max_m=a.clutter_range_max, frame_period_s=a.frame_period,
+                  cnr_db=30.0, motion="forward", azimuth_min_deg=-80.0, azimuth_max_deg=80.0,
+                  num_scatterers=a.scatterers, seed=a.seed)
+    if name == "clean":
+        return Impairments.clean(**common)
+    if name == "spiky":
+        return Impairments.clean(**common, texture_shape=nu, texture_cell_deg=a.texture_cell_deg)
+    # car-scale impairments: patchy road/verges, guard-rail-like discretes, a clutter edge inside the window
+    return Impairments(**common, edge_range_m=70.0, edge_step_db=6.0, num_discretes=40, discrete_db=25.0,
+                       patch_size_m=5.0, patch_size_deg=10.0, crab_deg=1.0, speed_jitter_mps=0.2,
+                       vibration_amp_mm=0.05, vibration_hz=30.0)
+
+
+def plot(results: dict, out_dir: Path):
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    for key, run in results["runs"].items():
+        ev = run["evaluation"]
+        v = np.array(ev["velocity_mps"])
+        fig, ax = plt.subplots(1, 2, figsize=(13, 4.5))
+        for name, m in ev["methods"].items():
+            if "sinr_loss_db" in m:
+                ax[0].plot(np.array(m.get("velocity_mps", v)), m["sinr_loss_db"], label=name)
+                roc = m.get("cfar_roc") or m.get("roc")
+                if roc:
+                    ax[1].semilogx(np.maximum(roc["pfa"], 1e-5), roc["pd"], label=name)
+        ax[0].set(xlabel="radial velocity hypothesis (m/s)", ylabel="SINR loss (dB)", ylim=(-50, 2),
+                  title=f"{key}: SINR loss vs Doppler (boresight)")
+        ax[1].axvline(1e-3, color="k", lw=0.8, ls=":")
+        ax[1].set(xlabel="false-alarm rate (measured)", ylabel="fraction of fake cars found",
+                  title=f"{key}: CA-CFAR detector", xlim=(1e-5, 1))
+        for x in ax:
+            x.grid(alpha=0.3)
+            x.legend()
+        fig.tight_layout()
+        fig.savefig(out_dir / f"{key}_sinr_loss_roc.png", dpi=110)
+        plt.close(fig)
+
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--config", required=True)
+    ap.add_argument("--manifest", default="outputs/highway/frame_manifest.json",
+                    help="per-frame lost-chirp flags (scripts/select_frames.py); built automatically if missing")
+    ap.add_argument("--inputs", nargs="+", required=True, help="capture files, globs allowed; every frame is used")
+    ap.add_argument("--output-dir", default="outputs/car_stap_lab")
+    ap.add_argument("--chunk-frames", type=int, default=100,
+                    help="test frames processed together (memory / resume step only; all frames are processed)")
+    ap.add_argument("--max-frames", type=int, default=None,
+                    help="QUICK CHECKS ONLY: first N frames of each file (default: all frames)")
+    ap.add_argument("--doppler-hypotheses", type=int, default=64,
+                    help="Doppler grid for the main methods (64 -> 0.9 m/s steps; JDL always uses one per chirp)")
+    ap.add_argument("--num-training", type=int, nargs="+", default=None,
+                    help="training bins per frame to sweep (default: the config value)")
+    ap.add_argument("--training-policy", nargs="+", default=["clean", "contaminated"],
+                    choices=["clean", "contaminated"],
+                    help="clean: target bins removed from training (best case); contaminated: left in (realistic)")
+    ap.add_argument("--backend", default="auto", choices=["auto", "cupy", "numpy_batched", "numpy"],
+                    help="auto = cupy (GPU) if available else numpy_batched; numpy = per-bin reference")
+    ap.add_argument("--precision", default=None, choices=["single", "double"],
+                    help="default single on GPU, double on CPU")
+    ap.add_argument("--batch-bins", type=int, default=32, help="(unused; kept so old commands still parse)")
+    ap.add_argument("--frame-batch", type=int, default=8,
+                    help="test frames solved together on the GPU (lower it if the GPU runs out of memory)")
+    ap.add_argument("--cfar-ref", type=int, default=16, help="CA-CFAR reference cells per side")
+    ap.add_argument("--cfar-guard", type=int, default=2, help="CA-CFAR guard cells per side")
+    ap.add_argument("--test-range", type=float, nargs=2, default=[30.0, 100.0])
+    ap.add_argument("--methods", nargs="+", default=["nonadaptive", "jdl", "efa", "pc", "mvdr", "nscm"])
+    ap.add_argument("--scenarios", nargs="+", default=["clean", "impaired", "spiky"],
+                    choices=["clean", "impaired", "spiky"])
+    ap.add_argument("--spiky-nu", type=float, nargs="+", default=[1.0, 0.3, 0.1],
+                    help="K-distribution shape per resolution cell for the spiky scenario (smaller = spikier)")
+    ap.add_argument("--texture-cell-deg", type=float, default=30.0, help="texture cell width (about one beamwidth)")
+    ap.add_argument("--cnr-db", type=float, nargs="+", default=[20.0, 30.0, 40.0],
+                    help="clutter / real power per element over the processed range")
+    ap.add_argument("--speed", type=float, default=27.78, help="platform speed m/s (100 km/h)")
+    ap.add_argument("--target-snr-db", type=float, nargs="+", default=[-25.0, -22.0, -19.0],
+                    help="fake-car strengths, per raw sample vs real power; one run per value "
+                         "(default: half, equal and double the power of -22 dB)")
+    ap.add_argument("--deltas", type=float, nargs="+", default=DEFAULT_DELTAS,
+                    help="target radial speed relative to the boresight clutter (m/s)")
+    ap.add_argument("--radar-height", type=float, default=1.13)
+    ap.add_argument("--tilt-up-deg", type=float, default=1.5)
+    ap.add_argument("--frame-period", type=float, default=0.02)
+    ap.add_argument("--clutter-range-max", type=float, default=125.0)
+    ap.add_argument("--scatterers", type=int, default=20000)
+    ap.add_argument("--seed", type=int, default=1)
+    a = ap.parse_args(argv)
+
+    t_start = time.time()
+    cc = load_capture_config(a.config)
+    tfr = int(cc.stap.training_frames)
+    n_trains = a.num_training or [int(cc.stap.num_training)]
+    xp, backend_used = resolve_car_backend(a.backend)
+    precision = a.precision or ("single" if backend_used == "cupy" else "double")
+    files = sorted({p for g in a.inputs for p in glob.glob(g)}, key=lambda p: (len(Path(p).name), Path(p).name))
+    if not files:
+        raise SystemExit(f"no input files match {a.inputs}")
+    manifest = ensure_manifest(a.manifest, files, a.config, cc)
+    print(f"backend: {backend_used} ({precision}), {len(files)} files, every frame except lost-chirp ones, "
+          f"chunks of {a.chunk_frames}, {a.doppler_hypotheses} Doppler hypotheses, training {n_trains} x {tfr} frames, "
+          f"policy {a.training_policy}", flush=True)
+    for path in files:
+        run_file(a, cc, path, manifest_entry(manifest, path), xp, backend_used, precision, n_trains, tfr)
+    print(f"all files done in {time.time() - t_start:.0f} s")
+    return 0
+
+
+def run_file(a, cc, path, entry, xp, backend_used, precision, n_trains, tfr) -> Path:
+    """Every non-corrupt frame of one file, chunk by chunk (resumable), merged per test condition."""
+    t_file = time.time()
+    half = tfr // 2
+    name = Path(path).name
+    out_dir = Path(a.output_dir) / Path(path).stem
+    out_dir.mkdir(parents=True, exist_ok=True)
+    res_path, prog_path = out_dir / "results.json", out_dir / "progress.json"
+    old = json.loads(res_path.read_text()) if res_path.exists() else None
+    if old is not None and old.get("schema") != RESULTS_SCHEMA:  # older format: keep aside, never mix
+        keep = res_path.with_name(f"results_v{old.get('schema', 1)}.json")
+        res_path.replace(keep)
+        print(f"older results (format {old.get('schema', 1)}) moved to {keep}")
+    nF = int(entry["num_frames"]) if a.max_frames is None else min(int(entry["num_frames"]), a.max_frames)
+    lost = np.asarray(entry["lost_chirp"], bool)[:nF]
+    chunks = [(s, min(s + a.chunk_frames, nF)) for s in range(0, nF, a.chunk_frames)]
+    scens = expand_scenarios(a.scenarios, a.spiky_nu)
+    conds = [(c, snr, nt, pol) for c in a.cnr_db for snr in a.target_snr_db for nt in n_trains
+             for pol in a.training_policy]
+    sig = {"schema": RESULTS_SCHEMA, "frames": nF, "chunk_frames": a.chunk_frames, "seed": a.seed,
+           "keys": sorted(run_key(s, c, nt, p, snr) for s, _, _ in scens for c, snr, nt, p in conds),
+           "methods": list(a.methods), "doppler_hypotheses": a.doppler_hypotheses}
+    prog = json.loads(prog_path.read_text()) if prog_path.exists() else None
+    if prog is not None and prog.get("signature") != sig:
+        print(f"[{name}] settings differ from the saved progress: starting this file again")
+        prog = None
+    prog = prog or {"signature": sig, "chunks_done": [], "acc": {}, "info": {}}
+
+    fmt = dataclasses.replace(cc.adc_format, num_frames=None)
+    cube, _ = load_capture_file(path, fmt, cc.allow_partial_final_frame, nF)
+    model = capture_model(cc)
+    D = model.num_channels * model.num_loops
+    nu = model.doppler_grid(a.doppler_hypotheses)
+    nu_j = model.doppler_grid(cc.adc_format.chirps_per_frame)
+    w = cc.waveform
+    vmax = (299792458.0 / w.carrier_frequency_hz) / (4 * (w.idle_time_s + w.ramp_end_time_s))  # single TX
+    look = direction_from_angles(0.0)
+    snr_ref = float(a.target_snr_db[0])  # cars are injected once at this strength and rescaled (exact: linear)
+    targets = make_targets(*a.test_range, snr_ref, a.deltas, a.speed, 0.0, a.radar_height, vmax)
+    (out_dir / "targets_truth.json").write_text(json.dumps(
+        {"frames": nF, "strengths_db": list(a.target_snr_db), "injected_at_db": snr_ref, "targets": targets}, indent=1))
+    pv = [0.0, a.speed * math.cos(math.radians(a.tilt_up_deg)), -a.speed * math.sin(math.radians(a.tilt_up_deg))]
+    gpu = xp if backend_used == "cupy" else None  # clutter synthesis on the GPU as well
+    print(f"[{name}] {nF} frames: {int((~lost).sum())} tested, {int(lost.sum())} corrupt (lost chirp) left out, "
+          f"{len(chunks)} chunks, {len(chunks) - len(prog['chunks_done'])} to do", flush=True)
+
+    for ci, (c0, c1) in enumerate(chunks):
+        if ci in prog["chunks_done"]:
+            continue
+        tc = time.time()
+        lo, hi = max(0, c0 - half), min(nF, c1 + half)  # + the training neighbours of the edge frames
+        tests = [f - lo for f in range(c0, c1) if not lost[f]]
+        bad = [f - lo for f in range(lo, hi) if lost[f]]
+        good = [f - lo for f in range(lo, hi) if not lost[f]]
+        for scen, kind, tex_nu in (scens if tests else []):
+            imp = dataclasses.replace(scenario_impairments(kind, a.speed, a, tex_nu), seed=a.seed + 1000 * ci)
+            t0 = time.time()
+            comp = inject(cc, cube[lo:hi], imp, [{k: t[k] for k in SIM_TARGET_KEYS} for t in targets],
+                          static_removal=False, log=lambda *x: None, xp=gpu)
+            t_inj = time.time() - t0
+            sn, raxis = to_snapshots(comp["real"], cc, cc.rx_calibration)
+            sc, _ = to_snapshots(comp["clutter"], cc, cc.rx_calibration)
+            st, _ = to_snapshots(comp["targets"], cc, cc.rx_calibration)
+            valid = (raxis.range_m >= cc.processing.range_min_m) & (raxis.range_m <= cc.processing.range_max_m)
+            test_bins = np.flatnonzero((raxis.range_m >= a.test_range[0]) & (raxis.range_m <= a.test_range[1]))
+            spk = spikiness(sc[tests], test_bins)
+            cnr0 = float(np.mean(np.abs(sc[tests][:, test_bins]) ** 2) / np.mean(np.abs(sn[tests][:, test_bins]) ** 2))
+            noise_el = float(np.mean(np.abs(sn[good][:, test_bins]) ** 2))
+            cells, cell_info = {}, {}
+            for grid_name, grid in (("main", nu), ("jdl", nu_j)):
+                W_na = build_method("nonadaptive", model, cc.stap).weights(None, model.steering(look, grid), grid).W
+                cells[grid_name], cell_info[grid_name] = target_cells(st[tests], W_na, targets, raxis, test_bins)
+            common = dict(cfar_ref=a.cfar_ref, cfar_guard=a.cfar_guard, log=lambda *x: None, backend=xp,
+                          precision=precision, frame_batch=a.frame_batch, exclude_frames=bad)
+            amp = {snr: 10 ** ((snr - snr_ref) / 20) for snr in a.target_snr_db}  # car amplitude vs injected
+            groups = {}
+            for cnr, snr, nt, pol in conds:
+                groups.setdefault((cnr, nt, pol), []).append(snr)
+            for (cnr, nt, pol), snrs in groups.items():
+                g = math.sqrt(10 ** (cnr / 10) / cnr0)
+                base = {"noise": sn, "clutter": sc * g}
+                base["train"] = base["noise"] + base["clutter"]  # the same data WITHOUT the fake cars
+                methods = {m: build_method(m, model, cc.stap, noise_level=noise_el, platform_velocity_mps=pv)
+                           for m in a.methods if m != "jdl"}
+                # clean: the filters learn from the data without the fake cars, so ONE set of filters serves
+                # every car strength (scored by rescaling the cars' filtered output: exact, it is linear).
+                # contaminated: the cars are in the learning data, so each strength learns its own filters.
+                jobs = [(snrs, "train")] if pol == "clean" else [([s], "total") for s in snrs]
+                for js, tkey in jobs:
+                    t1 = time.time()
+                    if tkey == "total":
+                        snaps = dict(base, targets=st * amp[js[0]])
+                        scales = [1.0]
+                    else:
+                        snaps = dict(base, targets=st)
+                        scales = [amp[s] for s in js]
+                    snaps["total"] = base["train"] + snaps["targets"]
+                    evs = evaluate(snaps, model, methods, look, nu, tests, test_bins, valid, nt, cc.stap.num_guard,
+                                   tfr, truth_cells=cells["main"], training_key=tkey, target_scales=scales, **common)
+                    if "jdl" in a.methods:
+                        jdl = JointDomainLocalized(model, look, noise_level=noise_el,
+                                                   forward_backward=bool(cc.stap.forward_backward))
+                        ejs = evaluate(snaps, model, {"jdl": jdl}, look, nu_j, tests, test_bins, valid, nt,
+                                       cc.stap.num_guard, tfr, truth_cells=cells["jdl"], training_key=tkey,
+                                       target_scales=scales, **common)
+                        for s_amp, ej in ejs.items():
+                            if "sinr_loss_db" in ej["methods"]["jdl"]:
+                                ej["methods"]["jdl"]["velocity_mps"] = ej["velocity_mps"]  # its own Doppler grid
+                            evs[s_amp]["methods"]["jdl"] = ej["methods"]["jdl"]
+                    t_eval = (time.time() - t1) / len(js)
+                    for snr, s_amp in zip(js, scales):
+                        ev = evs[s_amp]
+                        key = run_key(scen, cnr, nt, pol, snr)
+                        acc = EvalAccumulator(D, a.cfar_ref, state=prog["acc"].get(key))
+                        acc.add(ev, len(tests), {m: cells["jdl"] if m == "jdl" else cells["main"] for m in ev["methods"]})
+                        prog["acc"][key] = acc.state()
+                        info = prog["info"].setdefault(key, {
+                            "scenario": scen, "texture_shape": tex_nu, "cnr_db": cnr, "target_snr_db": snr,
+                            "num_training": nt, "training_frames": tfr, "training_policy": pol,
+                            "training_data": "without the fake cars" if pol == "clean" else "with the fake cars",
+                            "impairments": comp["impairments"], "target_cells": cell_info,
+                            "test_range_m": [float(raxis.range_m[test_bins[0]]), float(raxis.range_m[test_bins[-1]])],
+                            "inject_seconds": 0.0, "evaluate_seconds": 0.0, "spikiness_sum": {k: 0.0 for k in spk},
+                            "spikiness_frames": 0})
+                        info["inject_seconds"] += t_inj / len(conds)
+                        info["evaluate_seconds"] += t_eval
+                        for k, v in spk.items():
+                            info["spikiness_sum"][k] += v * len(tests)
+                        info["spikiness_frames"] += len(tests)
+        prog["chunks_done"].append(ci)
+        prog_path.write_text(json.dumps(prog))  # only complete chunks are saved: a restart never double-counts
+        left = len(chunks) - len(prog["chunks_done"])
+        print(f"[{name}] chunk {len(prog['chunks_done'])}/{len(chunks)} (frames {c0}-{c1 - 1}, {len(tests)} tested): "
+              f"{time.time() - tc:.0f} s, about {left * (time.time() - tc) / 3600:.1f} h left for this file", flush=True)
+
+    results = {"schema": RESULTS_SCHEMA, "input": str(path), "frames_in_file": nF,
+               "frames_tested": int((~lost).sum()), "frames_corrupt_left_out": int(lost.sum()),
+               "corrupt_frames": np.flatnonzero(lost).tolist(), "chunks": len(chunks), "backend": backend_used,
+               "precision": precision, "args": vars(a), "runs": {}}
+    for key, state in prog["acc"].items():
+        ev = EvalAccumulator(D, a.cfar_ref, state=state).result()
+        info = dict(prog["info"][key])
+        n_spk, s_spk = info.pop("spikiness_frames"), info.pop("spikiness_sum")
+        info["spikiness"] = {k: v / max(n_spk, 1) for k, v in s_spk.items()}
+        info.update({"backend": backend_used, "precision": precision, "frames_tested": ev["frames"],
+                     "measured_cnr_db": ev["cnr_per_element_db"], "evaluation": ev})
+        results["runs"][key] = info
+        summ = ", ".join(f"{n}: MDV5 {m['mdv_mps']['5db']:.1f} Pd {m['cfar']['0.001']['matched_pd']:.2f}"
+                         for n, m in ev["methods"].items() if "mdv_mps" in m and "cfar" in m)
+        print(f"[{name} {key}] {ev['frames']} frames, CNR {ev['cnr_per_element_db']:.1f} dB | {summ}", flush=True)
+    res_path.write_text(json.dumps(results))
+    plot(results, out_dir)
+    print(f"[{name}] done in {time.time() - t_file:.0f} s -> {res_path}", flush=True)
+    return res_path
+
+
+if __name__ == "__main__":
+    sys.exit(main())

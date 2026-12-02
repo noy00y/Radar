@@ -645,7 +645,7 @@ def validate_simulation_config(cfg: SimulationConfig) -> None:
         _check(s.loading_value >= 0, "stap.loading_value must be >= 0", errors)
         _check(s.num_training % 2 == 0, "stap.num_training must be even (symmetric window)", errors)
         _check(s.efa_num_bins % 2 == 1, "stap.efa_num_bins must be odd", errors)
-        known = {"nonadaptive", "mvdr", "efa", "pc"}
+        known = {"nonadaptive", "mvdr", "nscm", "efa", "pc"}
         _check(set(s.methods) <= known,
                f"stap.methods must be a subset of {sorted(known)} in simulation ('dpca' is capture-only)", errors)
         _check(s.training_frames == 1, "stap.training_frames > 1 is supported for hardware captures only", errors)
