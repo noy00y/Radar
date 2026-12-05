@@ -406,7 +406,8 @@ class _BasisState:
 
 
 def run_adaptive_frames(components: dict, train, method, S, nu_grid, test_frames, test_bins, valid, num_training,
-                        num_guard, training_frames, bad=(), xp=np, precision: str = "single", frame_batch: int = 8):
+                        num_guard, training_frames, bad=(), xp=np, precision: str = "single", frame_batch: int = 8,
+                        keep=None):
     """Outputs of an adaptive method for EVERY test frame of a chunk at once.
 
     The training covariance of test cell (f, b) is the mean of x x^H over the training bins of b
@@ -415,6 +416,8 @@ def run_adaptive_frames(components: dict, train, method, S, nu_grid, test_frames
     per-frame path. Each snapshot's contribution is computed once per frame (float64), summed over
     range with running (prefix) sums, and only the solves run in ``precision``.
     components: {name: (F, R, D)} test data filtered with the same weights.
+    keep: optional (F, R) bool, False = that training snapshot is left out (training-data selection);
+    each test cell then averages over its remaining snapshots only.
     Returns ({name: (n_test, n_bins, J) complex128}, seconds)."""
     from .stap import select_training_bins
 
@@ -432,8 +435,12 @@ def run_adaptive_frames(components: dict, train, method, S, nu_grid, test_frames
     bad = {int(g) for g in bad}
     wins = [[g for g in range(f - half, f - half + training_frames) if 0 <= g < F and g not in bad] or [f]
             for f in test_frames]
+    kp = np.ones((F, R_bins)) if keep is None else np.asarray(keep, bool).astype(float)
+    ck = np.concatenate([np.zeros((F, 1)), np.cumsum(kp, axis=1)], axis=1)  # (F, R+1) kept snapshots
+    per_frame = (ck[:, re] - ck[:, rs]).sum(axis=2)  # (F, n_bins) kept training snapshots per frame
+    counts = np.stack([per_frame[w].sum(axis=0) for w in wins])  # (n_test, n_bins)
     fb_rows = 2 if (method.forward_backward and method.name in ("efa", "jdl")) else 1
-    min_rows = int(min(len(w) for w in wins) * n_tr.min())
+    min_rows = int(counts.min())
     if method.name in ("mvdr", "nscm") and (2 * min_rows if method.forward_backward else min_rows) < D:
         from .covariance import InsufficientTrainingError
 
@@ -459,6 +466,10 @@ def run_adaptive_frames(components: dict, train, method, S, nu_grid, test_frames
     def prefix(g):
         if g not in cache:
             Q, p = _row_contributions(xp.asarray(np.asarray(train[g], np.complex128)), method, st, xp)
+            if keep is not None:
+                kg = xp.asarray(kp[g])
+                Q = Q * kg.reshape((-1,) + (1,) * (Q.ndim - 1))
+                p = None if p is None else p * kg
             C = xp.concatenate([xp.zeros((1,) + Q.shape[1:], Q.dtype), xp.cumsum(Q, axis=0)], axis=0)
             Cp = None if p is None else xp.concatenate([xp.zeros(1, p.dtype), xp.cumsum(p)])
             cache[g] = (C, Cp)
@@ -484,7 +495,7 @@ def run_adaptive_frames(components: dict, train, method, S, nu_grid, test_frames
                 acc = acc + window_sum(C)
                 if Cp is not None:
                     accp = accp + window_sum(Cp)
-            rows = xp.asarray(len(wins[i]) * n_tr)  # (n_bins,)
+            rows = xp.asarray(np.maximum(counts[i], 1))  # (n_bins,) training snapshots of each test cell
             shape = (-1,) + (1,) * (acc.ndim - 1)
             Rm = acc / (fb_rows * rows).reshape(shape)
             Rs.append(Rm)

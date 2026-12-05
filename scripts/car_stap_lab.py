@@ -262,7 +262,23 @@ def main(argv=None) -> int:
     ap.add_argument("--clutter-range-max", type=float, default=125.0)
     ap.add_argument("--scatterers", type=int, default=20000)
     ap.add_argument("--seed", type=int, default=1)
+    ap.add_argument("--censor", nargs="+", default=["none"], choices=["none", "gip", "gip_tuned", "ai"],
+                    help="training-data selection for the contaminated policy: none, gip (classical, textbook "
+                         "threshold), gip_tuned (classical, threshold tuned like the AI's; needs --censor-model), "
+                         "ai (needs --censor-model); each adds the policy contaminated_<name>")
+    ap.add_argument("--censor-model", default="outputs/censor/censor_model.pkl",
+                    help="AI censor trained by scripts/censor_train.py")
+    ap.add_argument("--censor-max-fraction", type=float, default=0.25,
+                    help="never remove more than this fraction of a frame's learning snapshots")
+    ap.add_argument("--collect-dir", default=None,
+                    help="COLLECT MODE: save AI training examples here (contaminated data) instead of evaluating")
+    ap.add_argument("--collect-per-condition", type=int, default=150,
+                    help="collect mode: car snapshots kept per chunk and condition (plus twice as many car-free)")
     a = ap.parse_args(argv)
+    pols = [p for p in a.training_policy if p == "clean"]
+    if "contaminated" in a.training_policy:
+        pols += ["contaminated" if c == "none" else f"contaminated_{c}" for c in a.censor]
+    a.policies = ["contaminated"] if a.collect_dir else pols
 
     t_start = time.time()
     cc = load_capture_config(a.config)
@@ -276,7 +292,7 @@ def main(argv=None) -> int:
     manifest = ensure_manifest(a.manifest, files, a.config, cc)
     print(f"backend: {backend_used} ({precision}), {len(files)} files, every frame except lost-chirp ones, "
           f"chunks of {a.chunk_frames}, {a.doppler_hypotheses} Doppler hypotheses, training {n_trains} x {tfr} frames, "
-          f"policy {a.training_policy}", flush=True)
+          f"policy {a.policies}" + (f", COLLECT MODE -> {a.collect_dir}" if a.collect_dir else ""), flush=True)
     for path in files:
         run_file(a, cc, path, manifest_entry(manifest, path), xp, backend_used, precision, n_trains, tfr)
     print(f"all files done in {time.time() - t_start:.0f} s")
@@ -285,10 +301,12 @@ def main(argv=None) -> int:
 
 def run_file(a, cc, path, entry, xp, backend_used, precision, n_trains, tfr) -> Path:
     """Every non-corrupt frame of one file, chunk by chunk (resumable), merged per test condition."""
+    from radar_stap.censor import build_censor, car_labels, snapshot_features
+
     t_file = time.time()
     half = tfr // 2
     name = Path(path).name
-    out_dir = Path(a.output_dir) / Path(path).stem
+    out_dir = Path(a.collect_dir or a.output_dir) / Path(path).stem
     out_dir.mkdir(parents=True, exist_ok=True)
     res_path, prog_path = out_dir / "results.json", out_dir / "progress.json"
     old = json.loads(res_path.read_text()) if res_path.exists() else None
@@ -301,10 +319,13 @@ def run_file(a, cc, path, entry, xp, backend_used, precision, n_trains, tfr) -> 
     chunks = [(s, min(s + a.chunk_frames, nF)) for s in range(0, nF, a.chunk_frames)]
     scens = expand_scenarios(a.scenarios, a.spiky_nu)
     conds = [(c, snr, nt, pol) for c in a.cnr_db for snr in a.target_snr_db for nt in n_trains
-             for pol in a.training_policy]
+             for pol in a.policies]
     sig = {"schema": RESULTS_SCHEMA, "frames": nF, "chunk_frames": a.chunk_frames, "seed": a.seed,
            "keys": sorted(run_key(s, c, nt, p, snr) for s, _, _ in scens for c, snr, nt, p in conds),
-           "methods": list(a.methods), "doppler_hypotheses": a.doppler_hypotheses}
+           "methods": list(a.methods), "doppler_hypotheses": a.doppler_hypotheses,
+           "collect": bool(a.collect_dir), "censor_max_fraction": a.censor_max_fraction,
+           "censor_model": ([str(a.censor_model), Path(a.censor_model).stat().st_mtime]
+                            if {"ai", "gip_tuned"} & set(a.censor) and Path(a.censor_model).exists() else None)}
     prog = json.loads(prog_path.read_text()) if prog_path.exists() else None
     if prog is not None and prog.get("signature") != sig:
         print(f"[{name}] settings differ from the saved progress: starting this file again")
@@ -317,6 +338,13 @@ def run_file(a, cc, path, entry, xp, backend_used, precision, n_trains, tfr) -> 
     D = model.num_channels * model.num_loops
     nu = model.doppler_grid(a.doppler_hypotheses)
     nu_j = model.doppler_grid(cc.adc_format.chirps_per_frame)
+    S_main = model.steering(direction_from_angles(0.0), nu)
+    censors = {} if a.collect_dir else {c: build_censor(c, D, a.censor_model, a.censor_max_fraction)
+                                         for c in a.censor if c != "none"}
+    for cn_ in ("ai", "gip_tuned"):
+        if cn_ in censors and Path(path).stem in censors[cn_].info.get("trained_on", []):
+            raise SystemExit(f"{name}: the model {a.censor_model} ({cn_}) was trained on this recording; evaluate "
+                             f"it with the model trained on the other half")
     w = cc.waveform
     vmax = (299792458.0 / w.carrier_frequency_hz) / (4 * (w.idle_time_s + w.ramp_end_time_s))  # single TX
     look = direction_from_angles(0.0)
@@ -337,6 +365,7 @@ def run_file(a, cc, path, entry, xp, backend_used, precision, n_trains, tfr) -> 
         tests = [f - lo for f in range(c0, c1) if not lost[f]]
         bad = [f - lo for f in range(lo, hi) if lost[f]]
         good = [f - lo for f in range(lo, hi) if not lost[f]]
+        collect_buf = []
         for scen, kind, tex_nu in (scens if tests else []):
             imp = dataclasses.replace(scenario_impairments(kind, a.speed, a, tex_nu), seed=a.seed + 1000 * ci)
             t0 = time.time()
@@ -351,6 +380,8 @@ def run_file(a, cc, path, entry, xp, backend_used, precision, n_trains, tfr) -> 
             spk = spikiness(sc[tests], test_bins)
             cnr0 = float(np.mean(np.abs(sc[tests][:, test_bins]) ** 2) / np.mean(np.abs(sn[tests][:, test_bins]) ** 2))
             noise_el = float(np.mean(np.abs(sn[good][:, test_bins]) ** 2))
+            if a.collect_dir:  # real objects in the recording itself: unknown label, never used as examples
+                real_amb = snapshot_features(sn, S_main, valid)[..., -1] > 10.0
             cells, cell_info = {}, {}
             for grid_name, grid in (("main", nu), ("jdl", nu_j)):
                 W_na = build_method("nonadaptive", model, cc.stap).weights(None, model.steering(look, grid), grid).W
@@ -380,14 +411,41 @@ def run_file(a, cc, path, entry, xp, backend_used, precision, n_trains, tfr) -> 
                         snaps = dict(base, targets=st)
                         scales = [amp[s] for s in js]
                     snaps["total"] = base["train"] + snaps["targets"]
+                    keep, cstat = None, None
+                    if a.collect_dir:
+                        feats = snapshot_features(snaps["total"], S_main, valid)
+                        lab = car_labels(snaps["targets"], noise_el)
+                        fi, bi = np.meshgrid(tests, np.flatnonzero(valid), indexing="ij")
+                        fi, bi = fi.ravel(), bi.ravel()
+                        y = lab[fi, bi]
+                        pos, neg = np.flatnonzero(y), np.flatnonzero(~y & ~real_amb[fi, bi])
+                        rng = np.random.default_rng([a.seed, ci, len(collect_buf)])
+                        k = a.collect_per_condition
+                        sel = np.concatenate([rng.choice(pos, min(pos.size, k), replace=False),
+                                              rng.choice(neg, min(neg.size, 2 * k), replace=False)])
+                        collect_buf.append({"X": feats[fi[sel], bi[sel]].astype(np.float16), "y": y[sel],
+                                            "frame": (fi[sel] + lo).astype(np.int32), "bin": bi[sel].astype(np.int32),
+                                            "scenario": np.full(sel.size, scen), "cnr_db": np.full(sel.size, cnr),
+                                            "car_db": np.full(sel.size, js[0])})
+                        continue
+                    cname = pol.split("_", 1)[1] if "_" in pol else None
+                    if cname:
+                        keep = censors[cname].keep(snaps["total"], S_main, valid)
+                        lab = car_labels(snaps["targets"], noise_el)
+                        vm = np.broadcast_to(np.asarray(valid, bool), keep.shape)[tests]
+                        kt, lt = keep[tests], lab[tests]
+                        cstat = {"removed": float((~kt & vm).sum() / vm.sum()),
+                                 "car_snapshots_removed": float((~kt & lt & vm).sum() / max((lt & vm).sum(), 1)),
+                                 "carfree_snapshots_removed": float((~kt & ~lt & vm).sum() / max((~lt & vm).sum(), 1))}
                     evs = evaluate(snaps, model, methods, look, nu, tests, test_bins, valid, nt, cc.stap.num_guard,
-                                   tfr, truth_cells=cells["main"], training_key=tkey, target_scales=scales, **common)
+                                   tfr, truth_cells=cells["main"], training_key=tkey, target_scales=scales,
+                                   training_keep=keep, **common)
                     if "jdl" in a.methods:
                         jdl = JointDomainLocalized(model, look, noise_level=noise_el,
                                                    forward_backward=bool(cc.stap.forward_backward))
                         ejs = evaluate(snaps, model, {"jdl": jdl}, look, nu_j, tests, test_bins, valid, nt,
                                        cc.stap.num_guard, tfr, truth_cells=cells["jdl"], training_key=tkey,
-                                       target_scales=scales, **common)
+                                       target_scales=scales, training_keep=keep, **common)
                         for s_amp, ej in ejs.items():
                             if "sinr_loss_db" in ej["methods"]["jdl"]:
                                 ej["methods"]["jdl"]["velocity_mps"] = ej["velocity_mps"]  # its own Doppler grid
@@ -412,12 +470,22 @@ def run_file(a, cc, path, entry, xp, backend_used, precision, n_trains, tfr) -> 
                         for k, v in spk.items():
                             info["spikiness_sum"][k] += v * len(tests)
                         info["spikiness_frames"] += len(tests)
+                        if cstat:
+                            cs = info.setdefault("censor_sum", {k: 0.0 for k in cstat})
+                            for k, v in cstat.items():
+                                cs[k] += v * len(tests)
+        if a.collect_dir and collect_buf:
+            np.savez_compressed(out_dir / f"chunk{ci:03d}.npz",
+                                **{k: np.concatenate([b[k] for b in collect_buf]) for k in collect_buf[0]})
         prog["chunks_done"].append(ci)
         prog_path.write_text(json.dumps(prog))  # only complete chunks are saved: a restart never double-counts
         left = len(chunks) - len(prog["chunks_done"])
         print(f"[{name}] chunk {len(prog['chunks_done'])}/{len(chunks)} (frames {c0}-{c1 - 1}, {len(tests)} tested): "
               f"{time.time() - tc:.0f} s, about {left * (time.time() - tc) / 3600:.1f} h left for this file", flush=True)
 
+    if a.collect_dir:
+        print(f"[{name}] collected AI training examples in {out_dir} ({time.time() - t_file:.0f} s)", flush=True)
+        return out_dir
     results = {"schema": RESULTS_SCHEMA, "input": str(path), "frames_in_file": nF,
                "frames_tested": int((~lost).sum()), "frames_corrupt_left_out": int(lost.sum()),
                "corrupt_frames": np.flatnonzero(lost).tolist(), "chunks": len(chunks), "backend": backend_used,
@@ -427,6 +495,8 @@ def run_file(a, cc, path, entry, xp, backend_used, precision, n_trains, tfr) -> 
         info = dict(prog["info"][key])
         n_spk, s_spk = info.pop("spikiness_frames"), info.pop("spikiness_sum")
         info["spikiness"] = {k: v / max(n_spk, 1) for k, v in s_spk.items()}
+        if "censor_sum" in info:  # fractions of the test frames' learning snapshots removed
+            info["censor"] = {k: v / max(n_spk, 1) for k, v in info.pop("censor_sum").items()}
         info.update({"backend": backend_used, "precision": precision, "frames_tested": ev["frames"],
                      "measured_cnr_db": ev["cnr_per_element_db"], "evaluation": ev})
         results["runs"][key] = info

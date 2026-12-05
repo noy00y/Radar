@@ -254,7 +254,8 @@ def circular_mdv(loss_db: np.ndarray, vel: np.ndarray, thr_db: float) -> tuple[f
 def evaluate(snaps: dict, model, methods: dict, direction, nu_grid, test_frames, test_bins, valid,
              num_training=128, num_guard=3, training_frames=9, sinr_required_db=13.0, truth_cells=None, log=print,
              backend=None, precision="double", batch_bins=32, cfar_ref=16, cfar_guard=2, cfar_pfas=(1e-3, 1e-2),
-             real_object_pfa=1e-4, exclude_frames=None, training_key="total", target_scales=None, frame_batch=8):
+             real_object_pfa=1e-4, exclude_frames=None, training_key="total", target_scales=None, frame_batch=8,
+             training_keep=None):
     """snaps: dict of (frames, bins, D) arrays with keys total, noise, clutter, targets.
     backend: None = per-bin reference; an array module (numpy / cupy, see batched.resolve_backend)
     runs every adaptive method (mvdr / nscm / pc / efa / jdl) for ALL test frames at once
@@ -263,7 +264,9 @@ def evaluate(snaps: dict, model, methods: dict, direction, nu_grid, test_frames,
     on its remaining neighbours.
     training_key: which snaps entry the filters learn from ("total"; or e.g. one without the targets).
     target_scales: score the SAME filters for several target amplitude scales (only valid when the
-    training data does not contain the targets); returns {scale: result} instead of one result."""
+    training data does not contain the targets); returns {scale: result} instead of one result.
+    training_keep: optional (frames, bins) bool; False = that snapshot is never used as training
+    (training-data selection, see censor.py)."""
     from .batched import BATCHED_METHODS, run_adaptive_frames
 
     bad = {int(g) for g in (exclude_frames or ())}
@@ -289,7 +292,7 @@ def evaluate(snaps: dict, model, methods: dict, direction, nu_grid, test_frames,
             if backend is not None and meth.adaptive and meth.name in BATCHED_METHODS:
                 ys, t_w = run_adaptive_frames({k: snaps[k] for k in keys}, snaps[training_key], meth, S, nu_grid,
                                               list(test_frames), tb, valid, num_training, num_guard, training_frames,
-                                              bad, backend, precision, frame_batch)
+                                              bad, backend, precision, frame_batch, keep=training_keep)
                 out.update(ys)
             elif not meth.adaptive:  # fixed weights: every frame and bin at once
                 Wc = meth.weights(None, S, nu_grid).W.conj()
@@ -302,7 +305,10 @@ def evaluate(snaps: dict, model, methods: dict, direction, nu_grid, test_frames,
                     for k, b in enumerate(tb):
                         tr = select_training_bins(int(b), num_training, num_guard, valid)
                         t0 = time.perf_counter()
-                        W = meth.weights(pool[:, tr].reshape(-1, D), S, nu_grid).W
+                        rows_ = pool[:, tr].reshape(-1, D)
+                        if training_keep is not None:
+                            rows_ = rows_[np.asarray(training_keep, bool)[fr][:, tr].reshape(-1)]
+                        W = meth.weights(rows_, S, nu_grid).W
                         t_w += time.perf_counter() - t0
                         Wc = W.conj()
                         for key in keys:

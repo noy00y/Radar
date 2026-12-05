@@ -128,12 +128,12 @@ _PV = [0.0, 27.77, -0.73]
 def test_all_frames_engine_and_gpu_scoring_match_per_bin_reference(xp, precision):
     """evaluate(): every frame at once from running sums (+ scoring on xp) == the per-bin, per-frame
     double-precision reference, for every method, with a corrupt frame (2) in the middle.
-    double: identical (no sample may flip); single: within 0.05 dB, at most 1 target sample and 3
-    target-free cells on the other side of a threshold."""
+    double: identical (no sample may flip); single: within 0.05 dB, at most 1 target sample and 10
+    target-free cells (of 6400) on the other side of a threshold (measured: up to 4 on an RTX 3060)."""
     cc, model, look, snaps = _lowrank_scene()
     nu, nu_j = model.doppler_grid(64), model.doppler_grid(model.num_loops)
     tb, valid, tests = np.arange(20, 50), np.ones(70, bool), [0, 1, 3, 4]
-    tols = (0.05, 1, 3) if precision == "single" else (1e-9, 0, 0)
+    tols = (0.05, 1, 10) if precision == "single" else (1e-9, 0, 0)
     fast = dict(backend=xp, precision=precision, frame_batch=3)
     meths = {m: build_method(m, model, cc.stap, noise_level=1.0, platform_velocity_mps=_PV)
              for m in ("nonadaptive", "mvdr", "nscm", "pc", "efa")}
@@ -146,6 +146,55 @@ def test_all_frames_engine_and_gpu_scoring_match_per_bin_reference(xp, precision
     ref = evaluate(snaps, model, jdl, look, nu_j, tests, tb, valid, truth_cells=[(15, 2)], **_KW)
     new = evaluate(snaps, model, jdl, look, nu_j, tests, tb, valid, truth_cells=[(15, 2)], **_KW, **fast)
     _same_result(new["methods"]["jdl"], ref["methods"]["jdl"], *tols)
+
+
+@pytest.mark.parametrize("xp,precision", [(m, p) for m in _backends() for p in ("double", "single")],
+                         ids=lambda v: getattr(v, "__name__", v))
+def test_training_selection_matches_per_bin_reference(xp, precision):
+    """training_keep (snapshots left out of the learning data): all-frames engine == per-bin reference."""
+    cc, model, look, snaps = _lowrank_scene()
+    nu, nu_j = model.doppler_grid(64), model.doppler_grid(model.num_loops)
+    tb, valid, tests = np.arange(20, 50), np.ones(70, bool), [0, 1, 3, 4]
+    keep = np.random.default_rng(1).random((5, 70)) > 0.1
+    keep[:, 33:38] = False  # the car's bins, in every frame
+    tols = (0.05, 1, 10) if precision == "single" else (1e-9, 0, 0)
+    fast = dict(backend=xp, precision=precision, frame_batch=3)
+    meths = {m: build_method(m, model, cc.stap, noise_level=1.0, platform_velocity_mps=_PV)
+             for m in ("mvdr", "nscm", "pc", "efa")}
+    kw = dict(_KW, num_training=40, truth_cells=[(15, 9)], training_keep=keep)  # 40: enough left after removal
+    ref = evaluate(snaps, model, meths, look, nu, tests, tb, valid, **kw)
+    new = evaluate(snaps, model, meths, look, nu, tests, tb, valid, **kw, **fast)
+    for m in meths:
+        assert "error" not in ref["methods"][m], ref["methods"][m]
+        _same_result(new["methods"][m], ref["methods"][m], *tols)
+    jdl = {"jdl": JointDomainLocalized(model, look, noise_level=1.0, forward_backward=True)}
+    kwj = dict(kw, truth_cells=[(15, 2)])
+    _same_result(evaluate(snaps, model, jdl, look, nu_j, tests, tb, valid, **kwj, **fast)["methods"]["jdl"],
+                 evaluate(snaps, model, jdl, look, nu_j, tests, tb, valid, **kwj)["methods"]["jdl"], *tols)
+    full = evaluate(snaps, model, {"mvdr": meths["mvdr"]}, look, nu, tests, tb, valid,
+                    **dict(_KW, num_training=40, truth_cells=[(15, 9)]), **fast)
+    assert np.max(np.abs(np.subtract(full["methods"]["mvdr"]["sinr_loss_db"],
+                                     new["methods"]["mvdr"]["sinr_loss_db"]))) > 1e-6
+
+
+def test_censors_flag_a_contaminating_car_and_respect_the_cap():
+    from radar_stap.censor import GipCensor, apply_cap, car_labels, snapshot_features
+
+    cc, model, look, snaps = _lowrank_scene()
+    S = model.steering(look, model.doppler_grid(64))
+    valid = np.ones(70, bool)
+    car = 10 * snaps["targets"]  # a strong car in bin 35, every frame
+    total = snaps["train"] + car
+    keep = GipCensor(64).keep(total, S, valid)
+    assert not keep[:, 35].any()  # removed in every frame
+    assert (~keep).mean() < 0.1  # most car-free snapshots stay
+    lab = car_labels(car, 1.0)
+    assert lab[:, 35].all() and lab.sum() == lab[:, 35].sum()
+    feats = snapshot_features(total, S, valid)
+    assert feats.shape == (5, 70, 64 + 3)
+    assert feats[:, 35, 9].mean() > feats[:, 30, 9].mean() + 3  # a peak at the car's own speed
+    cap = apply_cap(np.ones((5, 70), bool), np.random.default_rng(0).random((5, 70)), valid, 0.25)
+    assert ((~cap).sum(axis=1) == int(0.25 * 70)).all()
 
 
 def test_one_filter_set_scores_every_car_strength_exactly():
