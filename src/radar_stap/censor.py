@@ -26,27 +26,35 @@ from scipy.stats import gamma
 FEATURE_VERSION = 1
 
 
-def gip(Xv: np.ndarray, loading: float = 1e-3, window: int = 64, block: int = 16) -> np.ndarray:
+def _host(a):
+    return np.asarray(a.get() if hasattr(a, "get") else a)
+
+
+def gip(Xv, loading: float = 1e-3, window: int = 64, block: int = 16, xp=np) -> np.ndarray:
     """Local generalized inner product x^H R^-1 x / D of every snapshot Xv (F, n, D); R is the sample
     covariance of the same frame over about ``window`` neighbouring bins (at least 2D snapshots),
-    diagonally loaded by ``loading`` x its mean eigenvalue. About 1 for a typical snapshot."""
+    diagonally loaded by ``loading`` x its mean eigenvalue. About 1 for a typical snapshot.
+    All frames of a block are one batched matrix product + solve (on the GPU with xp=cupy).
+    Returns NumPy (F, n)."""
+    Xv = xp.asarray(Xv)
     F, n, D = Xv.shape
-    out = np.empty((F, n))
+    out = xp.empty((F, n))
+    eye = xp.eye(D, dtype=Xv.dtype)
     for b0 in range(0, n, block):
         b1 = min(b0 + block, n)
         lo, hi = max(0, b0 - window // 2), min(n, b1 + window // 2)
         while hi - lo < 2 * D and (lo > 0 or hi < n):
             lo, hi = max(0, lo - 8), min(n, hi + 8)
         T = Xv[:, lo:hi]
-        R = np.einsum("fnd,fne->fde", T, T.conj()) / T.shape[1]  # R[d, e] = mean x_d x_e^*
-        R = R + loading * (np.trace(R, axis1=1, axis2=2).real / D)[:, None, None] * np.eye(D)
-        x = np.swapaxes(Xv[:, b0:b1], 1, 2)  # (F, D, m)
-        Y = np.linalg.solve(R, x)
-        out[:, b0:b1] = np.real(np.sum(np.conj(x) * Y, axis=1)) / D
-    return out
+        R = xp.matmul(xp.swapaxes(T, 1, 2), xp.conj(T)) / T.shape[1]  # R[d, e] = mean x_d x_e^*
+        R = R + loading * (xp.real(xp.trace(R, axis1=1, axis2=2)) / D)[:, None, None] * eye
+        x = xp.swapaxes(Xv[:, b0:b1], 1, 2)  # (F, D, m)
+        Y = xp.linalg.solve(R, x)
+        out[:, b0:b1] = xp.real(xp.sum(xp.conj(x) * Y, axis=1)) / D
+    return _host(out)
 
 
-def snapshot_features(X, S, valid, half_window: int = 16) -> np.ndarray:
+def snapshot_features(X, S, valid, half_window: int = 16, xp=np) -> np.ndarray:
     """Per-snapshot features (F, R, J + 3) float32 from received data only; 0 outside ``valid``.
 
     X (F, R, D) snapshots; S (D, J) look-direction steering (one column per tested speed).
@@ -66,7 +74,7 @@ def snapshot_features(X, S, valid, half_window: int = 16) -> np.ndarray:
     w = 2 * half_window + 1
     exc = Pdb - uniform_filter1d(Pdb, w, axis=1, mode="nearest")
     exct = Tdb - uniform_filter1d(Tdb, w, axis=1, mode="nearest")
-    g = gip(Xv)
+    g = gip(Xv, xp=xp)
     J = Pdb.shape[-1]
     out = np.zeros((F, R, J + 3), np.float32)
     out[:, v, :J] = exc
@@ -110,12 +118,19 @@ class GipCensor:
         self.pfa, self.max_fraction = float(pfa), float(max_fraction)
         self.threshold = float(gamma.ppf(1 - pfa, D) / gamma.ppf(0.5, D)) if threshold is None else float(threshold)
         self.info = {}
+        self.xp = np
 
     def keep(self, X, S, valid) -> np.ndarray:
         v = np.flatnonzero(np.asarray(valid, bool))
-        g = gip(np.asarray(X)[:, v].astype(np.complex128))
+        g = gip(np.asarray(X)[:, v].astype(np.complex128), xp=self.xp)
         score = np.zeros(np.asarray(X).shape[:2])
         score[:, v] = g / np.median(g, axis=1, keepdims=True)
+        return apply_cap(score > self.threshold, score, valid, self.max_fraction)
+
+    def keep_from_features(self, feats, valid) -> np.ndarray:
+        """Same rule from snapshot_features() output (its GIP column), so GIP and AI share one pass."""
+        score = 10 ** (np.asarray(feats[..., -2], float) / 10)
+        score[:, ~np.asarray(valid, bool)] = 0.0
         return apply_cap(score > self.threshold, score, valid, self.max_fraction)
 
 
@@ -134,9 +149,10 @@ class AiCensor:
         self.model, self.threshold = d["model"], float(d["threshold"])
         self.half_window, self.max_fraction = int(d["half_window"]), float(max_fraction)
         self.info = {k: d[k] for k in ("metrics", "trained_on", "gip_threshold") if k in d}
+        self.xp = np
 
     def scores(self, X, S, valid) -> np.ndarray:
-        feats = snapshot_features(X, S, valid, self.half_window)
+        feats = snapshot_features(X, S, valid, self.half_window, xp=self.xp)
         v = np.flatnonzero(np.asarray(valid, bool))
         p = np.zeros(feats.shape[:2])
         p[:, v] = self.model.predict_proba(feats[:, v].reshape(-1, feats.shape[-1]))[:, 1].reshape(len(feats), v.size)
@@ -146,19 +162,30 @@ class AiCensor:
         p = self.scores(X, S, valid)
         return apply_cap(p >= self.threshold, p, valid, self.max_fraction)
 
+    def keep_from_features(self, feats, valid) -> np.ndarray:
+        v = np.flatnonzero(np.asarray(valid, bool))
+        p = np.zeros(feats.shape[:2])
+        p[:, v] = self.model.predict_proba(feats[:, v].reshape(-1, feats.shape[-1]))[:, 1].reshape(len(feats), v.size)
+        return apply_cap(p >= self.threshold, p, valid, self.max_fraction)
 
-def build_censor(name: str, D: int, model_path=None, max_fraction: float = 0.25, gip_pfa: float = 1e-3):
+
+def build_censor(name: str, D: int, model_path=None, max_fraction: float = 0.25, gip_pfa: float = 1e-3, xp=np):
+    """xp: array module for the GIP part (cupy = GPU); the classifier itself runs on the CPU."""
     if name == "gip":
-        return GipCensor(D, gip_pfa, max_fraction)
+        g = GipCensor(D, gip_pfa, max_fraction)
+        g.xp = xp
+        return g
     if name == "gip_tuned":
         ai = build_censor("ai", D, model_path, max_fraction)  # the tuned threshold lives in the same file
         if "gip_threshold" not in ai.info:
             raise SystemExit(f"{model_path} has no tuned GIP threshold: re-run scripts/censor_train.py")
         g = GipCensor(D, gip_pfa, max_fraction, threshold=ai.info["gip_threshold"])
-        g.name, g.info = "gip_tuned", {"trained_on": ai.info.get("trained_on", [])}
+        g.name, g.info, g.xp = "gip_tuned", {"trained_on": ai.info.get("trained_on", [])}, xp
         return g
     if name == "ai":
         if model_path is None or not Path(model_path).exists():
             raise SystemExit(f"AI censor model not found: {model_path} (run scripts/censor_train.py first)")
-        return AiCensor(model_path, max_fraction)
+        c = AiCensor(model_path, max_fraction)
+        c.xp = xp
+        return c
     raise ValueError(f"unknown censor {name!r}")

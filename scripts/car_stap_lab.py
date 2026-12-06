@@ -262,16 +262,23 @@ def main(argv=None) -> int:
     ap.add_argument("--clutter-range-max", type=float, default=125.0)
     ap.add_argument("--scatterers", type=int, default=20000)
     ap.add_argument("--seed", type=int, default=1)
-    ap.add_argument("--censor", nargs="+", default=["none"], choices=["none", "gip", "gip_tuned", "ai"],
+    ap.add_argument("--snapshot-cache", default=None,
+                    help="save the injected snapshots per chunk + road here and reuse them in later runs "
+                         "(about 2 GB per recording and road type set; refuses if the data settings differ)")
+    ap.add_argument("--censor", nargs="+", default=["none"], choices=["none", "gip", "gip_tuned", "ai", "oracle"],
                     help="training-data selection for the contaminated policy: none, gip (classical, textbook "
                          "threshold), gip_tuned (classical, threshold tuned like the AI's; needs --censor-model), "
-                         "ai (needs --censor-model); each adds the policy contaminated_<name>")
+                         "ai (needs --censor-model), oracle (VALIDATION ONLY: removes exactly the snapshots the "
+                         "answer key says hold a car); each adds the policy contaminated_<name>")
     ap.add_argument("--censor-model", default="outputs/censor/censor_model.pkl",
                     help="AI censor trained by scripts/censor_train.py")
     ap.add_argument("--censor-max-fraction", type=float, default=0.25,
                     help="never remove more than this fraction of a frame's learning snapshots")
     ap.add_argument("--collect-dir", default=None,
                     help="COLLECT MODE: save AI training examples here (contaminated data) instead of evaluating")
+    ap.add_argument("--collect-chunk-step", type=int, default=1,
+                    help="collect mode: use every Nth chunk (training examples are a sample anyway; "
+                         "evaluation always uses every frame)")
     ap.add_argument("--collect-per-condition", type=int, default=150,
                     help="collect mode: car snapshots kept per chunk and condition (plus twice as many car-free)")
     a = ap.parse_args(argv)
@@ -339,8 +346,20 @@ def run_file(a, cc, path, entry, xp, backend_used, precision, n_trains, tfr) -> 
     nu = model.doppler_grid(a.doppler_hypotheses)
     nu_j = model.doppler_grid(cc.adc_format.chirps_per_frame)
     S_main = model.steering(direction_from_angles(0.0), nu)
-    censors = {} if a.collect_dir else {c: build_censor(c, D, a.censor_model, a.censor_max_fraction)
-                                         for c in a.censor if c != "none"}
+    cxp = xp if backend_used == "cupy" else np  # GIP / features on the GPU too
+    censors = {} if a.collect_dir else {c: build_censor(c, D, a.censor_model, a.censor_max_fraction, xp=cxp)
+                                         for c in a.censor if c not in ("none", "oracle")}
+    if a.snapshot_cache:  # cached snapshots are only valid for the exact same injected data
+        csig = {k: vars(a)[k] for k in ("seed", "scatterers", "speed", "radar_height", "tilt_up_deg", "test_range",
+                                         "deltas", "chunk_frames", "max_frames", "texture_cell_deg",
+                                         "clutter_range_max", "frame_period", "config")}
+        csig["injected_car_db"] = float(a.target_snr_db[0])
+        sig_path = Path(a.snapshot_cache) / "signature.json"
+        if sig_path.exists() and json.loads(sig_path.read_text()) != csig:
+            raise SystemExit(f"{sig_path}: cached snapshots were made with different settings; use another "
+                             f"--snapshot-cache folder")
+        sig_path.parent.mkdir(parents=True, exist_ok=True)
+        sig_path.write_text(json.dumps(csig, indent=1))
     for cn_ in ("ai", "gip_tuned"):
         if cn_ in censors and Path(path).stem in censors[cn_].info.get("trained_on", []):
             raise SystemExit(f"{name}: the model {a.censor_model} ({cn_}) was trained on this recording; evaluate "
@@ -358,7 +377,7 @@ def run_file(a, cc, path, entry, xp, backend_used, precision, n_trains, tfr) -> 
           f"{len(chunks)} chunks, {len(chunks) - len(prog['chunks_done'])} to do", flush=True)
 
     for ci, (c0, c1) in enumerate(chunks):
-        if ci in prog["chunks_done"]:
+        if ci in prog["chunks_done"] or (a.collect_dir and ci % max(1, a.collect_chunk_step)):
             continue
         tc = time.time()
         lo, hi = max(0, c0 - half), min(nF, c1 + half)  # + the training neighbours of the edge frames
@@ -369,19 +388,39 @@ def run_file(a, cc, path, entry, xp, backend_used, precision, n_trains, tfr) -> 
         for scen, kind, tex_nu in (scens if tests else []):
             imp = dataclasses.replace(scenario_impairments(kind, a.speed, a, tex_nu), seed=a.seed + 1000 * ci)
             t0 = time.time()
-            comp = inject(cc, cube[lo:hi], imp, [{k: t[k] for k in SIM_TARGET_KEYS} for t in targets],
-                          static_removal=False, log=lambda *x: None, xp=gpu)
+            cdir = None if not a.snapshot_cache else Path(a.snapshot_cache) / Path(path).stem
+            cf = None if cdir is None else cdir / f"chunk{ci:03d}_{scen}.npz"  # this road's clutter + cars
+            cr = None if cdir is None else cdir / f"chunk{ci:03d}_real.npy"  # the real recording: same for every road
+            if cf is not None and cf.exists() and cr.exists():
+                z = np.load(cf)
+                sn, sc, st = np.load(cr), z["sc"], z["st"]
+                comp = {"impairments": json.loads(str(z["impairments"]))}
+                _, raxis = to_snapshots(cube[lo:lo + 1], cc, cc.rx_calibration)
+            else:
+                comp = inject(cc, cube[lo:hi], imp, [{k: t[k] for k in SIM_TARGET_KEYS} for t in targets],
+                              static_removal=False, log=lambda *x: None, xp=gpu)
+                sn, raxis = to_snapshots(comp["real"], cc, cc.rx_calibration)
+                sc, _ = to_snapshots(comp["clutter"], cc, cc.rx_calibration)
+                st, _ = to_snapshots(comp["targets"], cc, cc.rx_calibration)
+                if cf is not None:  # complex64; written to a temp file first so a crash never leaves half a file
+                    sn, sc, st = (np.asarray(x, np.complex64) for x in (sn, sc, st))
+                    cdir.mkdir(parents=True, exist_ok=True)
+                    if not cr.exists():
+                        tmp = cr.with_name(cr.stem + ".tmp.npy")
+                        np.save(tmp, sn)
+                        tmp.replace(cr)
+                    tmp = cf.with_name(cf.stem + ".tmp.npz")
+                    np.savez(tmp, sc=sc, st=st, impairments=json.dumps(comp["impairments"]))
+                    tmp.replace(cf)
             t_inj = time.time() - t0
-            sn, raxis = to_snapshots(comp["real"], cc, cc.rx_calibration)
-            sc, _ = to_snapshots(comp["clutter"], cc, cc.rx_calibration)
-            st, _ = to_snapshots(comp["targets"], cc, cc.rx_calibration)
             valid = (raxis.range_m >= cc.processing.range_min_m) & (raxis.range_m <= cc.processing.range_max_m)
             test_bins = np.flatnonzero((raxis.range_m >= a.test_range[0]) & (raxis.range_m <= a.test_range[1]))
             spk = spikiness(sc[tests], test_bins)
             cnr0 = float(np.mean(np.abs(sc[tests][:, test_bins]) ** 2) / np.mean(np.abs(sn[tests][:, test_bins]) ** 2))
             noise_el = float(np.mean(np.abs(sn[good][:, test_bins]) ** 2))
+            feat_cache = {}  # (CNR, car strength) -> features: GIP and AI share one pass
             if a.collect_dir:  # real objects in the recording itself: unknown label, never used as examples
-                real_amb = snapshot_features(sn, S_main, valid)[..., -1] > 10.0
+                real_amb = snapshot_features(sn, S_main, valid, xp=cxp)[..., -1] > 10.0
             cells, cell_info = {}, {}
             for grid_name, grid in (("main", nu), ("jdl", nu_j)):
                 W_na = build_method("nonadaptive", model, cc.stap).weights(None, model.steering(look, grid), grid).W
@@ -413,7 +452,7 @@ def run_file(a, cc, path, entry, xp, backend_used, precision, n_trains, tfr) -> 
                     snaps["total"] = base["train"] + snaps["targets"]
                     keep, cstat = None, None
                     if a.collect_dir:
-                        feats = snapshot_features(snaps["total"], S_main, valid)
+                        feats = snapshot_features(snaps["total"], S_main, valid, xp=cxp)
                         lab = car_labels(snaps["targets"], noise_el)
                         fi, bi = np.meshgrid(tests, np.flatnonzero(valid), indexing="ij")
                         fi, bi = fi.ravel(), bi.ravel()
@@ -430,8 +469,14 @@ def run_file(a, cc, path, entry, xp, backend_used, precision, n_trains, tfr) -> 
                         continue
                     cname = pol.split("_", 1)[1] if "_" in pol else None
                     if cname:
-                        keep = censors[cname].keep(snaps["total"], S_main, valid)
                         lab = car_labels(snaps["targets"], noise_el)
+                        if cname == "oracle":  # VALIDATION ONLY: the answer key itself (perfect flagging)
+                            keep = np.broadcast_to(np.asarray(valid, bool), lab.shape) & ~lab
+                        else:
+                            fk = (cnr, js[0])
+                            if fk not in feat_cache:
+                                feat_cache[fk] = snapshot_features(snaps["total"], S_main, valid, xp=cxp)
+                            keep = censors[cname].keep_from_features(feat_cache[fk], valid)
                         vm = np.broadcast_to(np.asarray(valid, bool), keep.shape)[tests]
                         kt, lt = keep[tests], lab[tests]
                         cstat = {"removed": float((~kt & vm).sum() / vm.sum()),
@@ -479,7 +524,8 @@ def run_file(a, cc, path, entry, xp, backend_used, precision, n_trains, tfr) -> 
                                 **{k: np.concatenate([b[k] for b in collect_buf]) for k in collect_buf[0]})
         prog["chunks_done"].append(ci)
         prog_path.write_text(json.dumps(prog))  # only complete chunks are saved: a restart never double-counts
-        left = len(chunks) - len(prog["chunks_done"])
+        step = max(1, a.collect_chunk_step) if a.collect_dir else 1
+        left = sum(1 for c in range(len(chunks)) if c not in prog["chunks_done"] and c % step == 0)
         print(f"[{name}] chunk {len(prog['chunks_done'])}/{len(chunks)} (frames {c0}-{c1 - 1}, {len(tests)} tested): "
               f"{time.time() - tc:.0f} s, about {left * (time.time() - tc) / 3600:.1f} h left for this file", flush=True)
 

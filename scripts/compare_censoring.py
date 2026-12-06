@@ -26,9 +26,11 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from radar_stap.capture import load_capture_config  # noqa: E402
 from radar_stap.stap_lab import EvalAccumulator, capture_model  # noqa: E402
 
-POLICIES = ["clean", "contaminated", "contaminated_gip", "contaminated_gip_tuned", "contaminated_ai"]
+POLICIES = ["clean", "contaminated", "contaminated_gip", "contaminated_gip_tuned", "contaminated_ai",
+            "contaminated_oracle"]
 LABEL = {"clean": "perfect (ceiling)", "contaminated": "none (floor)", "contaminated_gip": "GIP textbook",
-         "contaminated_gip_tuned": "GIP tuned", "contaminated_ai": "AI"}
+         "contaminated_gip_tuned": "GIP tuned", "contaminated_ai": "AI",
+         "contaminated_oracle": "oracle (answer-key flagging)"}
 METHOD_ORDER = ["nonadaptive", "efa", "jdl", "pc", "mvdr", "nscm"]
 SAME_ARGS = ("seed", "scenarios", "spiky_nu", "cnr_db", "target_snr_db", "deltas", "scatterers", "speed",
              "radar_height", "tilt_up_deg", "test_range", "doppler_hypotheses", "chunk_frames", "texture_cell_deg",
@@ -56,37 +58,93 @@ def main(argv=None) -> int:
     ap.add_argument("--pfa", default="0.001")
     a = ap.parse_args(argv)
     old = {rec_name(R): R for R in (json.loads(Path(p).read_text()) for p in glob.glob(a.old))}
-    new = {rec_name(R): R for R in (json.loads(Path(p).read_text()) for p in glob.glob(a.new))}
+    new = {}  # recording -> every new result set for it (main run, oracle, textbook GIP, ...)
+    for p in sorted(glob.glob(a.new)):
+        R = json.loads(Path(p).read_text())
+        new.setdefault(rec_name(R), []).append(R)
     recs = sorted(set(new), key=lambda n: (len(n), n))
     if not recs:
         raise SystemExit(f"no new results match {a.new}")
     missing = [r for r in recs if r not in old]
     if missing:
         raise SystemExit(f"no old results for {missing} (looked in {a.old})")
-    warn = [f"{r}: {k} old {old[r]['args'].get(k)} != new {new[r]['args'].get(k)}" for r in recs for k in SAME_ARGS
-            if old[r]["args"].get(k) != new[r]["args"].get(k)]
-    R0 = new[recs[0]]
+    SUBSET_OK = {"scenarios", "spiky_nu", "cnr_db", "target_snr_db"}  # a subset sees the same data (seeded per chunk)
+
+    def differs(k, o, n):
+        if k in SUBSET_OK and isinstance(o, list) and isinstance(n, list):
+            return not set(n) <= set(o)
+        return o != n
+
+    warn = [f"{r}: {k} old {old[r]['args'].get(k)} != new {R['args'].get(k)}" for r in recs for R in new[r]
+            for k in SAME_ARGS if differs(k, old[r]["args"].get(k), R["args"].get(k))]
+    R0 = new[recs[0]][0]
     cc = load_capture_config(R0["args"]["config"])
     model = capture_model(cc)
     D, cref = model.num_channels * model.num_loops, int(R0["args"]["cfar_ref"])
 
-    runs = {}  # (base key, policy) -> merged evaluation; censor stats
-    cstats = {}
+    def merge(rs):
+        runs, cstats = {}, {}  # (base key, policy) -> merged evaluation; censor stats
+        for r in rs:
+            new_keys = {k for R in new[r] for k in R["runs"]}
+            for src in [old[r], *new[r]]:
+                for key, run in src["runs"].items():
+                    base, pol = split_key(key)
+                    if pol not in POLICIES or (src is old[r] and key in new_keys):
+                        continue  # a new run wins if it has the same condition
+                    acc = runs.setdefault((base, pol), EvalAccumulator(D, cref))
+                    cg = cells_of(run)
+                    ev = run["evaluation"]
+                    acc.add(ev, ev["frames"], {m: cg["jdl"] if m == "jdl" else cg["main"] for m in ev["methods"]})
+                    if "censor" in run:
+                        cstats.setdefault(pol, []).append(run["censor"])
+        return {k: acc.result() for k, acc in runs.items()}, cstats
+
+    # which recordings each selection has finished on (they finish at different times)
+    cover = {}
     for r in recs:
-        for src in (old[r], new[r]):
-            for key, run in src["runs"].items():
-                base, pol = split_key(key)
-                if pol not in POLICIES or (src is old[r] and key in new[r]["runs"]):
-                    continue  # the new run wins if it has the same condition
-                acc = runs.setdefault((base, pol), EvalAccumulator(D, cref))
-                cg = cells_of(run)
-                ev = run["evaluation"]
-                acc.add(ev, ev["frames"], {m: cg["jdl"] if m == "jdl" else cg["main"] for m in ev["methods"]})
-                if "censor" in run:
-                    cstats.setdefault(pol, []).append(run["censor"])
-    merged = {k: acc.result() for k, acc in runs.items()}
-    bases = sorted({b for b, _ in merged})
-    pols = [p for p in POLICIES if any((b, p) in merged for b in bases)]
+        for R in new[r]:
+            for k in R["runs"]:
+                cover.setdefault(split_key(k)[1], set()).add(r)
+    order = sorted((p for p in cover if p in POLICIES), key=lambda p: (-len(cover[p]), POLICIES.index(p)))
+    groups = []  # one report per distinct set of recordings: every column over exactly those recordings
+    for p in order:
+        if frozenset(cover[p]) not in groups:
+            groups.append(frozenset(cover[p]))
+    L = ["# Training-data selection: does it help?", "",
+         "* fair Pd = cars found at the same false-alarm rate for every method (" + a.pfa + ")",
+         "* gap closed = how much of the drop from 'cars in the learning data' is recovered",
+         "  (0% = no help, 100% = as good as perfect selection, below 0% = it made things worse)",
+         "* each table uses exactly the same recordings and conditions in every column"]
+    if warn:
+        L += ["", "**WARNING: old and new runs used different settings, so they did not see identical data:**"]
+        L += [f"* {w}" for w in warn[:20]]
+    shown = set()
+    for gi, rs in enumerate(groups):
+        rsl = sorted(rs, key=lambda n: (len(n), n))
+        cols = [p for p in order if rs <= cover[p]]
+        added = [p for p in cols if p not in shown]
+        shown |= set(cols)
+        title = ("Main comparison" if gi == 0 else
+                 f"Paired comparison: the {len(rs)} recordings that also have {', '.join(LABEL[p] for p in added)}")
+        L += ["", f"## {title}", "", f"* Recordings ({len(rs)}): {', '.join(rsl)}"]
+        L += report(rsl, cols, merge, new, val_args=a)
+    text = "\n".join(L) + "\n"
+    out = Path(a.out)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(text)
+    print(text)
+    print(f"written: {out}")
+    return 0
+
+
+def report(rsl, cols, merge, new, val_args):
+    """Tables for one set of recordings; cols = the selection policies run on all of them."""
+    a = val_args
+    merged, cstats = merge(rsl)
+    new_bases = {split_key(k)[0] for r in rsl for R in new[r] for k in R["runs"]}
+    bases = sorted({b for b, _ in merged} & new_bases)  # every column over the SAME conditions
+    pols = [p for p in POLICIES if (p in ("clean", "contaminated") or p in cols)
+            and any((b, p) in merged for b in bases)]
     methods = [m for m in METHOD_ORDER if any(m in ev["methods"] for ev in merged.values())]
 
     def val(base, pol, m, what="fair_pd"):
@@ -114,14 +172,7 @@ def main(argv=None) -> int:
             return "-"
         return f"{100 * (s - n) / (c - n):.0f}%"
 
-    L = ["# Training-data selection: does it help?", "",
-         f"* Held-out recordings combined: {len(recs)} ({', '.join(recs)})",
-         f"* Conditions: {len(bases)}; fair Pd = cars found at the same false-alarm rate ({a.pfa}) for everyone",
-         "* gap closed = how much of the drop from 'cars in the learning data' is recovered",
-         "  (0% = no help, 100% = as good as perfect selection, below 0% = it made things worse)"]
-    if warn:
-        L += ["", "**WARNING: old and new runs used different settings, so they did not see identical data:**"]
-        L += [f"* {w}" for w in warn[:20]]
+    L = [f"* Conditions: {len(bases)}"]
     head = ["method"] + [LABEL[p] for p in pols]
     gp = [p for p in pols if p.startswith("contaminated_")]
     head += [f"{LABEL[p]} gap closed" for p in gp]
@@ -153,13 +204,30 @@ def main(argv=None) -> int:
                 L.append(f"| {LABEL[p]} | " + " | ".join(
                     f"{100 * np.mean([x[k] for x in s]):.1f}%" for k in
                     ("removed", "car_snapshots_removed", "carfree_snapshots_removed")) + " |")
-    text = "\n".join(L) + "\n"
-    out = Path(a.out)
-    out.parent.mkdir(parents=True, exist_ok=True)
-    out.write_text(text)
-    print(text)
-    print(f"written: {out}")
-    return 0
+    if gp and len(rsl) > 1:  # consistency: does it help on (almost) every recording, or only on average?
+        per = {}
+        for r in rsl:
+            mr, _ = merge([r])
+            for m in methods:
+                for p in ["contaminated", *gp]:
+                    v = [mr[(b, p)]["methods"][m]["cfar"][a.pfa]["matched_pd"] for b in bases
+                         if (b, p) in mr and "cfar" in mr[(b, p)]["methods"].get(m, {})]
+                    if v:
+                        per[(r, m, p)] = float(np.mean(v))
+        pairs = [(p, "contaminated") for p in gp]
+        if "contaminated_ai" in gp and "contaminated_gip_tuned" in gp:
+            pairs.append(("contaminated_ai", "contaminated_gip_tuned"))
+        L += ["", "### 7. Consistency: on how many recordings is it better (fair Pd, all conditions)?", "",
+              "| method | " + " | ".join(f"{LABEL[x]} > {LABEL[y]}" for x, y in pairs) + " |",
+              "|" + "---|" * (1 + len(pairs))]
+        for m in methods:
+            cells = []
+            for x, y in pairs:
+                both = [r for r in rsl if (r, m, x) in per and (r, m, y) in per]
+                cells.append(f"{sum(per[(r, m, x)] > per[(r, m, y)] for r in both)} / {len(both)}" if both else "-")
+            if any(c != "-" for c in cells):
+                L.append(f"| {m} | " + " | ".join(cells) + " |")
+    return L
 
 
 if __name__ == "__main__":

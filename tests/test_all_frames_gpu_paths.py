@@ -193,8 +193,22 @@ def test_censors_flag_a_contaminating_car_and_respect_the_cap():
     feats = snapshot_features(total, S, valid)
     assert feats.shape == (5, 70, 64 + 3)
     assert feats[:, 35, 9].mean() > feats[:, 30, 9].mean() + 3  # a peak at the car's own speed
+    shared = GipCensor(64).keep_from_features(feats, valid)  # GIP from the shared feature pass
+    assert (shared == keep).mean() > 0.995 and not shared[:, 35].any()
     cap = apply_cap(np.ones((5, 70), bool), np.random.default_rng(0).random((5, 70)), valid, 0.25)
     assert ((~cap).sum(axis=1) == int(0.25 * 70)).all()
+
+
+@pytest.mark.parametrize("xp", _backends(), ids=lambda m: m.__name__)
+def test_gip_and_features_on_gpu_match_cpu(xp):
+    from radar_stap.censor import gip, snapshot_features
+
+    cc, model, look, snaps = _lowrank_scene()
+    S = model.steering(look, model.doppler_grid(64))
+    valid = np.ones(70, bool)
+    np.testing.assert_allclose(gip(snaps["total"], xp=xp), gip(snaps["total"]), rtol=1e-9)
+    np.testing.assert_allclose(snapshot_features(snaps["total"], S, valid, xp=xp),
+                               snapshot_features(snaps["total"], S, valid), atol=1e-4)
 
 
 def test_one_filter_set_scores_every_car_strength_exactly():

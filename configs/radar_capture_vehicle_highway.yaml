@@ -165,6 +165,14 @@ notes: >
   unwrapped up to ~105 km/h. Oncoming traffic wraps in speed (accepted). Run the car-regular
   experiment first to check the mount, signs and calibration at low speed.
 
+# Where the BIG outputs go (any folder or external drive; single quotes keep the backslash literal).
+# scripts/run_ai_experiment.py puts its snapshot cache (~33 GB for 12 recordings) and AI training
+# examples (~0.4 GB) under <root>\radar_stap\ai_experiment, and checks the drive is there, writable and
+# has room before starting. Small outputs (results, models, comparison.md) stay in outputs/.
+# Remove this section (or set root: null) to keep everything in outputs/.
+storage:
+  root: 'D:\Drive'
+
 studio:
   experiment: vehicle_highway
 

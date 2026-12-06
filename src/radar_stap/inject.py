@@ -77,6 +77,12 @@ class Impairments:
     texture_shape: float | None = None
     texture_cell_m: float | None = None
     texture_cell_deg: float = 30.0
+    # Geometry weighting of each ground scatterer (antenna pattern^2 x range falloff). True (default):
+    # recomputed every frame from the current position (zero behind the radar). False = the original,
+    # FLAWED behaviour (only to reproduce results made before the fix): computed once from the first
+    # frame, so with motion="forward" scatterers the car has driven past stay fully visible
+    # beside/behind the radar (at positive, receding speeds) and approaching ones keep their far-range weight.
+    per_frame_geometry: bool = True
 
     @classmethod
     def clean(cls, **kw) -> "Impairments":
@@ -203,6 +209,7 @@ def build_clutter_field(imp: Impairments, cfg, geom, rng):
     a = np.deg2rad(az)
     pos = np.column_stack([geom.position[0] + rho * np.sin(a), geom.position[1] + rho * np.cos(a), np.zeros(n)])
     w = geom.pattern_gain(pos) ** 2 * (r / imp.range_min_m) ** (-imp.range_power_exponent)
+    geo0 = w.copy()  # the geometry part alone, for per-frame reweighting
     if imp.patch_sigma_db > 0:
         pr = np.floor(r / imp.patch_size_m).astype(int)
         pa = np.floor((az - imp.azimuth_min_deg) / imp.patch_size_deg).astype(int)
@@ -227,7 +234,22 @@ def build_clutter_field(imp: Impairments, cfg, geom, rng):
         p[disc] = p.mean() * 10 ** (imp.discrete_db / 10)
     amp = np.sqrt(p) * (rng.standard_normal(n) + 1j * rng.standard_normal(n)) / math.sqrt(2)
     return {"positions": pos, "amplitudes": amp, "powers": p, "slant_range_m": r, "azimuth_deg": az,
-            "discretes": disc, "texture": texture}
+            "discretes": disc, "texture": texture, "geometry_weight0": geo0}
+
+
+def geometry_reweight(field_: dict, geom, imp: Impairments) -> np.ndarray:
+    """Amplitude factor per scatterer that moves its frame-0 geometry weight to the CURRENT geometry
+    (antenna pattern^2 x range falloff at the current position); 0 behind the radar.
+
+    Scatterers are drawn uniform in (range, azimuth) around the FIRST frame's position, i.e. with an
+    areal density ~ 1/r0. After driving, the ground just ahead was far from that origin and is sparse;
+    the power factor r0 / r_now restores the density the first frame had at the current range, so the
+    road's strength does not fade along the chunk (it did: -6.7 dB at 8-20 m over 100 frames)."""
+    r = np.maximum(np.linalg.norm(field_["positions"] - np.asarray(geom.position)[None], axis=1), 1e-6)
+    now = geom.pattern_gain(field_["positions"]) ** 2 * (r / imp.range_min_m) ** (-imp.range_power_exponent)
+    now = now * np.asarray(field_["slant_range_m"]) / r  # density compensation
+    w0 = field_["geometry_weight0"]
+    return np.sqrt(np.divide(now, w0, out=np.zeros_like(now), where=w0 > 0))
 
 
 def texture_cell_from_waveform(cfg) -> float:
@@ -296,7 +318,8 @@ def inject(cc, real_cube: np.ndarray, imp: Impairments, targets: list[dict] | No
         los = field_["positions"] - geom.position[None]
         los /= np.linalg.norm(los, axis=1, keepdims=True)
         vel_s = (imp.icm_std_mps * rng.standard_normal(los.shape[0]))[:, None] * los
-        scat = sim.ScattererSet("clutter", field_["positions"], vel_s, field_["amplitudes"], field_["powers"], [])
+        amps = field_["amplitudes"] * geometry_reweight(field_, geom, imp) if imp.per_frame_geometry else field_["amplitudes"]
+        scat = sim.ScattererSet("clutter", field_["positions"], vel_s, amps, field_["powers"], [])
         coef = sim.mixer_amplitude(scat.amplitudes, cfg.radar.mixer_convention)
         Xc = fast_synthesize(scat, cfg, geom, coef) if xp is None else fast_synthesize_xp(scat, cfg, geom, coef, xp)
         Xt = sim.synthesize(scene.targets, cfg, geom) if targets else np.zeros_like(Xc)

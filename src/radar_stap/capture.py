@@ -119,7 +119,7 @@ def load_capture_config(path: str | Path) -> CaptureConfig:
         raise ConfigError("'provenance' is filled by the loader and must not be set in YAML")
 
     allowed = set(CaptureConfig.__dataclass_fields__)
-    ignored = {"studio"}
+    ignored = {"studio", "storage"}  # tool settings, not part of the capture (storage: run_ai_experiment.py)
     unknown = sorted(set(data) - allowed - ignored)
     if unknown:
         raise CaptureConfigError(

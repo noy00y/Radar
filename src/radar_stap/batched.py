@@ -266,7 +266,6 @@ def jdl_chunk(idx, x, st: _JdlState, method, xp):
     if st.Pb is not None:
         Z = xp.concatenate([Z, st.reduce(st.Pb[idx.reshape(-1)]).reshape(B, N, st.J, st.r)], axis=1)
     n = Z.shape[1]
-    D = st.L * st.C
     if n < st.r:
         from .covariance import InsufficientTrainingError
 
@@ -428,7 +427,6 @@ def run_adaptive_frames(components: dict, train, method, S, nu_grid, test_frames
     F, R_bins, D = train.shape
     tb = np.asarray(test_bins, int)
     trs = [select_training_bins(int(b), num_training, num_guard, valid) for b in tb]
-    n_tr = np.array([len(t) for t in trs], float)
     rs, re = _runs(trs)
     rs_d, re_d = xp.asarray(rs), xp.asarray(re)
     half = training_frames // 2

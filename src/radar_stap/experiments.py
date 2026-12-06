@@ -13,7 +13,7 @@ import numpy as np
 
 from .angle_processing import direction_from_angles, estimate_angle
 from .config import SimulationConfig, StapConfig, sim_derived, wavelength_for
-from .covariance import brennan_rank, covariance_diagnostics, sample_covariance
+from .covariance import brennan_rank, sample_covariance
 from .datacube import snapshots, to_virtual_cube
 from .detection import Detection, ca_cfar, cluster_detections, refine_to_local_power_peak
 from .doppler_processing import DopplerAxis, doppler_fft, range_doppler_map, tdm_phase_compensation
@@ -28,9 +28,8 @@ from .metrics import (
     wilson_interval,
 )
 from .range_processing import RangeAxis, expected_range_bin, parabolic_peak, range_fft, range_mask
-from .response_basis import ResponseBasis, build_basis, noise_covariance_scale
+from .response_basis import build_basis, noise_covariance_scale
 from .simulator import (
-    Scene,
     ScattererSet,
     SimulationResult,
     TargetTruth,
