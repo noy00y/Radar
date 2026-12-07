@@ -49,6 +49,11 @@ TEXTURE_GROUP = 16  # range bins pooled per spikiness estimate
 LOCAL_BINS = 21  # "typical" stationary power = running median over this many range bins (~12 m)
 MAX_STRONG_PER_CHUNK = 3000
 LN2 = math.log(2.0)
+SURVEY_VERSION = 2  # 2: added the speed-free "all echoes" measurement on every non-corrupt frame
+# noise from the lowest 10% of cell powers. Exact on noise alone; when echoes spread into almost every
+# cell it reads high, so the all-echo level reads LOW by <= ~1 dB at echo-to-noise <= 4 dB, 1.6 dB at 13 dB
+Q_NOISE = 0.10
+OCC_DB = (6.0, 10.0)  # occupancy thresholds over the noise of one beam cell
 
 
 def db(x):
@@ -82,7 +87,12 @@ class Survey:
         self.lim = float(1 << (cc.adc_format.adc_bits - 1))
         self.acc = {"frames_used": 0, "cnr": [], "noise": [], "image": np.zeros((R, NA)), "tex_num": 0.0,
                     "tex_den": 0.0, "disc": [], "mov": [], "near": [], "leak": [], "strong": [],
-                    "clip": 0, "samples": 0, "absmax": 0.0, "speed": [], "disc_cells": 0}
+                    "clip": 0, "samples": 0, "absmax": 0.0, "speed": [], "disc_cells": 0,
+                    "all_frames": 0, "all_noise": [], "all_enr": [], "occ": np.zeros((len(OCC_DB), R)),
+                    "occ_cells": np.zeros(R)}
+        # 4 orthogonal (DFT) beams of the 4-element array: their noise powers are independent exponentials
+        u = (2 * np.arange(self.C) + 1) / self.C - 1.0
+        self.A_occ = self.steer(np.degrees(np.arcsin(u)))
 
     # ---- helpers ------------------------------------------------------------------------------------
     def steer(self, deg) -> np.ndarray:
@@ -125,6 +135,54 @@ class Survey:
         self.acc["clip"] += int(np.sum((re >= self.lim - 1) | (im >= self.lim - 1)))
         self.acc["samples"] += int(re.size)
         self.acc["absmax"] = max(self.acc["absmax"], float(max(re.max(), im.max())))
+
+    def add_all(self, X, frames):
+        """EVERY non-corrupt frame, no ego speed needed: all echoes together (stationary objects, road,
+        rails, cars, windshield leakage) versus noise.
+
+        * noise sigma2: lowest-10% quantile of |Y|^2 over all (range, Doppler, channel) cells / -ln(0.9)
+        * echo-to-noise per range bin: (1/L) sum_j (mean_c |Y|^2 - sigma2) / sigma2 (Parseval, as the CNR)
+        * occupancy: fraction of (range, Doppler, beam) cells whose beam power is >= 6 / 10 dB over the
+          beam noise; noise alone gives exp(-10^(t/10)): 1.83% / 0.0045%
+        """
+        if len(frames) == 0:
+            return
+        Y = self.doppler(np.asarray(X))
+        a, vr, C, L = self.acc, self.vr, self.C, self.L
+        thr = np.array([10 ** (t / 10) for t in OCC_DB])
+        for i in range(len(frames)):
+            P = np.abs(Y[i]) ** 2  # (R, J, C)
+            s2 = float(np.quantile(P[vr], Q_NOISE) / -math.log(1.0 - Q_NOISE))
+            if not s2 > 0:
+                continue
+            a["all_frames"] += 1
+            a["all_noise"].append(s2)
+            a["all_enr"].append(((P.mean(axis=2) - s2).sum(axis=1) / L / s2).astype(np.float32))
+            B = np.abs(Y[i] @ self.A_occ.conj()) ** 2 / C**2 / (s2 / C)  # (R, J, beams), noise mean 1
+            a["occ"] += (B[None] >= thr[:, None, None, None]).sum(axis=(2, 3))
+            a["occ_cells"] += B.shape[1] * B.shape[2]
+
+    def summary_all(self) -> dict:
+        a, vr = self.acc, self.vr
+        n = a["all_frames"]
+        if n == 0:
+            return {"frames_used": 0}
+        enr = np.stack(a["all_enr"])
+        per_frame = enr[:, vr].mean(axis=1)
+        prof, occ_r = {}, {}
+        for r0 in range(int(self.cc.processing.range_min_m // 10 * 10), int(self.cc.processing.range_max_m) + 1, 10):
+            m = vr & (self.r_m >= r0) & (self.r_m < r0 + 10)
+            if m.any():
+                prof[f"{r0}-{r0 + 10} m"] = float(db(np.median(enr[:, m].mean(axis=1))))
+                occ_r[f"{r0}-{r0 + 10} m"] = float(100 * a["occ"][-1, m].sum() / a["occ_cells"][m].sum())
+        cells = a["occ_cells"][vr].sum()
+        return {"frames_used": int(n), "noise_db": float(db(np.median(a["all_noise"]))),
+                "enr_db_median": float(db(np.median(per_frame))),
+                "enr_db_p10_p90": [float(db(np.percentile(per_frame, 10))), float(db(np.percentile(per_frame, 90)))],
+                "enr_db_by_range": prof,
+                "occupancy_pct": {f">= {t:.0f} dB": float(100 * a["occ"][k, vr].sum() / cells) for k, t in enumerate(OCC_DB)},
+                "occupancy_chance_pct": {f">= {t:.0f} dB": float(100 * math.exp(-(10 ** (t / 10)))) for t in OCC_DB},
+                "occupancy_10db_pct_by_range": occ_r}
 
     def add(self, X, frames, speeds):
         """X (F, R, D) uncalibrated snapshots of usable frames; frames: their indices; speeds: ego m/s."""
@@ -286,7 +344,7 @@ class Survey:
     def summary(self) -> dict:
         a = self.acc
         n = a["frames_used"]
-        out = {"frames_used": n}
+        out = {"survey_version": SURVEY_VERSION, "all_echoes": self.summary_all(), "frames_used": n}
         if a["samples"]:
             out["adc"] = {"clipped_fraction": a["clip"] / a["samples"], "max_abs_code": a["absmax"],
                           "full_scale": self.lim}

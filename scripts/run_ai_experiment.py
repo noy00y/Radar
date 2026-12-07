@@ -45,7 +45,7 @@ DATA_ARGS = {"seed": "--seed", "scatterers": "--scatterers", "speed": "--speed",
              "clutter_range_max": "--clutter-range-max", "frame_period": "--frame-period", "cnr_db": "--cnr-db",
              "target_snr_db": "--target-snr-db", "deltas": "--deltas", "cfar_ref": "--cfar-ref",
              "cfar_guard": "--cfar-guard", "num_training": "--num-training", "max_frames": "--max-frames",
-             "manifest": "--manifest"}
+             "manifest": "--manifest", "cars": "--cars", "highway_world": "--highway-world"}
 
 
 def hours(s):
@@ -55,15 +55,16 @@ def hours(s):
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--inputs", nargs="+", default=["outputs/highway/bin*_Raw_0.bin"])
-    ap.add_argument("--old", default="outputs/bin*_results.json", help="results of the earlier full run")
-    ap.add_argument("--work", default="outputs/ai_experiment")
+    ap.add_argument("--old", default="outputs/highway_traffic/*/results.json",
+                    help="results of the baseline benchmark (scripts/car_stap_lab.py) on the same recordings")
+    ap.add_argument("--work", default="outputs/ai_experiment_v10")
     ap.add_argument("--budget-hours", type=float, default=None,
                     help="optional: do not START a unit that would end past this many hours (from the measured "
                          "time of earlier units of the same stage). Ctrl+C is always safe too")
     ap.add_argument("--stages", nargs="+", default=["main", "oracle", "gip"], choices=["main", "oracle", "gip"],
                     help="in priority order: main = GIP tuned + AI; oracle = answer-key upper bound; gip = textbook GIP")
     ap.add_argument("--methods", nargs="+", default=["mvdr", "nscm", "pc"])
-    ap.add_argument("--scenarios", nargs="+", default=["clean", "impaired", "spiky"])
+    ap.add_argument("--scenarios", nargs="+", default=None, help="default: the baseline run's road types")
     ap.add_argument("--spiky-nu", type=float, nargs="+", default=[0.1])
     ap.add_argument("--collect-chunk-step", type=int, default=5)
     ap.add_argument("--collect-per-condition", type=int, default=500)
@@ -95,10 +96,16 @@ def main(argv=None) -> int:
     missing = [Path(f).name for f in files if Path(f).name not in old]
     if missing:
         raise SystemExit(f"no old results for {missing} (looked for {a.old})")
+    stale = [n for n, R in old.items() if R.get("schema") != LAB.RESULTS_SCHEMA]
+    if stale:
+        raise SystemExit(f"old results {stale[:3]} are schema {old[stale[0]].get('schema')}, made on the flawed fake road "
+                         f"(before the geometry fixes). Make a new baseline with scripts/car_stap_lab.py first")
     o0 = old[Path(files[0]).name]["args"]
     differ = [(Path(f).name, k) for f in files for k in DATA_ARGS if old[Path(f).name]["args"].get(k) != o0.get(k)]
     if differ:
         raise SystemExit(f"the old results were made with different settings per recording: {differ[:5]}")
+    if a.scenarios is None:
+        a.scenarios = list(o0["scenarios"])
     if not set(a.scenarios) <= set(o0["scenarios"]) or not set(a.spiky_nu) <= set(o0["spiky_nu"]):
         raise SystemExit(f"--scenarios / --spiky-nu must be a subset of the old run's {o0['scenarios']} / {o0['spiky_nu']}")
     data = []
@@ -106,7 +113,8 @@ def main(argv=None) -> int:
         v = o0.get(k)
         if v is None:
             continue
-        data += [flag] + ([str(x) for x in v] if isinstance(v, list) else [str(v)])
+        val = lambda x: "real" if isinstance(x, float) and x == float("-inf") else str(x)  # noqa: E731  ('-inf' parses as a flag)
+        data += [flag] + ([val(x) for x in v] if isinstance(v, list) else [val(v)])
     cfg = o0["config"]
     sroot = storage_root(cfg, a.storage_root)
     big = work if sroot is None else sroot / "radar_stap" / Path(a.work).name  # big outputs live here
@@ -128,6 +136,14 @@ def main(argv=None) -> int:
     print(f"[0] big outputs (cache, AI examples): {big}"
           + (f" ({free_gb:.0f} GB free)" if free_gb is not None else "")
           + f"; small outputs (results, models, comparison.md): {work}", flush=True)
+
+    signature = {"schema": LAB.RESULTS_SCHEMA, "data": {k: o0.get(k) for k in DATA_ARGS},
+                 "files": files, "methods": a.methods, "scenarios": a.scenarios, "spiky_nu": a.spiky_nu,
+                 "stages": a.stages, "censors": a.censors, "extra": extra,
+                 "collect_step": a.collect_chunk_step, "collect_per_condition": a.collect_per_condition}
+    if status and status.get("signature") != signature:
+        raise SystemExit("AI work folder contains a different experiment/version; choose a fresh --work folder")
+    save(signature=signature)
 
     # ---- 1. collect --------------------------------------------------------------------------------
     t = time.time()

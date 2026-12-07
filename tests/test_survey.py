@@ -135,6 +135,27 @@ def test_clutter_geometry_follows_the_car():
     assert abs(db(P[-4:].mean()) - db(P[:4].mean())) < 1.0
 
 
+def test_all_echoes_needs_no_speed_and_matches_truth():
+    """Speed-free measurement: exact chance occupancy on noise alone; echo level within ~1.5 dB of truth
+    for echoes near/below the noise (as in the real recordings)."""
+    cc, ra, sn, sc, st = _scene("impaired", cnr_db=-2.0)
+    N = Survey(cc, ra.range_m)
+    N.add_all(sn, list(range(F)))
+    on = N.summary_all()
+    T = Survey(cc, ra.range_m)
+    s2 = float(np.mean(np.abs(T.doppler(sn)[:, T.vr]) ** 2))
+    assert abs(on["noise_db"] - db(s2)) < 0.15
+    assert abs(on["occupancy_pct"][">= 6 dB"] - on["occupancy_chance_pct"][">= 6 dB"]) < 0.2
+    assert on["occupancy_pct"][">= 10 dB"] < 0.02
+    S = Survey(cc, ra.range_m)
+    S.add_all(sn + sc + st, list(range(F)))
+    o = S.summary_all()
+    Ye = T.doppler(sc + st)
+    true = np.median(((np.abs(Ye) ** 2).mean(axis=3).sum(axis=2) / T.L / s2)[:, T.vr].mean(axis=1))
+    assert -1.5 < o["enr_db_median"] - db(true) < 0.3
+    assert o["occupancy_pct"][">= 10 dB"] > 10 * on["occupancy_pct"][">= 10 dB"] + 0.5
+
+
 def test_band_keeps_zero_speed_for_movers_and_handles_aliasing():
     cc = load_capture_config(CFG)
     T = Survey(cc, np.arange(10.0))

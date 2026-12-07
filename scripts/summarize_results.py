@@ -25,9 +25,10 @@ from radar_stap.capture import load_capture_config  # noqa: E402
 from radar_stap.stap_lab import EvalAccumulator, capture_model  # noqa: E402
 
 ADD = {"P_int", "P_c", "weight_seconds", "target_samples", "empty_cells", "roc_pd", "roc_pfa", "croc_pd",
-       "croc_pfa", "target_power", "notch_frac", "real_frac", "n"}
+       "croc_pfa", "target_power_j", "target_frames", "notch_frac", "real_frac", "n"}
 ADD_PREFIX = ("pd_", "fa_", "fanotch_", "real_", "ghost_")
 METHOD_ORDER = ["nonadaptive", "efa", "jdl", "pc", "mvdr", "nscm"]
+SCHEMA = 10  # = car_stap_lab.RESULTS_SCHEMA (checked in tests)
 
 
 def _add(a, b):
@@ -93,7 +94,7 @@ def main(argv=None) -> int:
     for rp in files:
         R = json.loads(rp.read_text())
         pp = rp.parent / "progress.json"
-        if R.get("schema") != 7 or not pp.exists():
+        if R.get("schema") != SCHEMA or not pp.exists():
             skipped.append(f"{rp.parent.name} (schema {R.get('schema')}, progress.json {'found' if pp.exists() else 'missing'})")
             continue
         P = json.loads(pp.read_text())
@@ -106,7 +107,7 @@ def main(argv=None) -> int:
             merged[key] = merge_states(merged.get(key), st)
             info.setdefault(key, R["runs"][key])
     if not per_file:
-        raise SystemExit("no complete schema-7 results found")
+        raise SystemExit(f"no complete schema-{SCHEMA} results found (older schemas used the flawed fake road)")
 
     pooled = {k: EvalAccumulator(D, cfar_ref, state=s).result() for k, s in merged.items()}
     methods = [m for m in METHOD_ORDER if any(m in ev["methods"] for ev in pooled.values())]
@@ -158,7 +159,7 @@ def main(argv=None) -> int:
                                  ("5. Fair Pd by fake-car strength (dB)", "car_strength_db",
                                   sorted({r["car_strength_db"] for r in rows_csv}))):
         L += table(title, [[m] + [fmt(avg(m, "fair_pd", **{field: lv}), ".2f") for lv in levels] for m in methods],
-                   ["method"] + [str(lv) for lv in levels])
+                   ["method"] + [("real only" if isinstance(lv, float) and np.isinf(lv) else str(lv)) for lv in levels])
     L += table("6. Training data x car strength (fair Pd)",
                [[m] + [fmt(avg(m, "fair_pd", training=t, car_strength_db=s), ".2f")
                        for t in sorted({r["training"] for r in rows_csv}) for s in sorted({r["car_strength_db"] for r in rows_csv})]

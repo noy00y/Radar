@@ -94,7 +94,10 @@ antenna:
 # tilt removed: residual channel phases 0/+15/+7/+2 deg, gains within +-1.2 dB. Verified on the
 # clean +45 deg pot capture (reads 44.6 deg). Valid for all three waveforms (centre frequencies
 # within 0.5 GHz). Same line in all three capture configs. Redo only if RX gain/HPF change.
-rx_calibration: [[0.880005, 0.0], [1.111025, -0.299494], [1.003105, -0.123091], [0.958239, -0.029133]]
+# Estimated IN THE CAR from the 12 highway recordings (scripts/survey.py, 16892 strong returns, fit on even
+# frames, scored on odd): focus 0.975 vs living-room 0.968 vs none 0.964; best on all 12 recordings.
+# Previous living-room value: [[0.880005, 0.0], [1.111025, -0.299494], [1.003105, -0.123091], [0.958239, -0.029133]]
+rx_calibration: [[1.0, 0.0], [1.2329, -0.173331], [1.214113, 0.019576], [1.155228, -0.060047]]
 # BODY frame (x = array axis, +x = RX4 side, y = boresight, z = up of the tilted board).
 # Driving straight ahead at v with boresight along travel and tilted UP 1.5 deg:
 #   v x [0, cos 1.5, -sin 1.5] = v x [0, 0.99966, -0.02618].

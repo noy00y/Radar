@@ -26,6 +26,8 @@ def main(argv=None):
     ap.add_argument("--config", required=True)
     ap.add_argument("--inputs", nargs="+", required=True, help="capture files (globs allowed)")
     ap.add_argument("--output", required=True)
+    ap.add_argument("--speed-v2", action="store_true", help="offline Doppler + range migration + continuity; unknown when evidence is weak")
+    ap.add_argument("--frame-period", type=float, default=0.02)
     a = ap.parse_args(argv)
     cc = load_capture_config(a.config)
     files = sorted({p for g in a.inputs for p in glob.glob(g)},
@@ -35,7 +37,7 @@ def main(argv=None):
     manifest = {"config": a.config, "rules": "see radar_stap.frame_select", "files": []}
     for p in files:
         t0 = time.time()
-        s = scan_file(p, cc)
+        s = scan_file(p, cc, speed_v2=a.speed_v2, frame_period_s=a.frame_period)
         manifest["files"].append(to_json(s))
         print(f"{Path(p).name}: {summarize(s)}  ({time.time() - t0:.0f} s)", flush=True)
     tot = {}

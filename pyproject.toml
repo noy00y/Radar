@@ -19,7 +19,8 @@ dependencies = [
 [project.optional-dependencies]
 dev = ["pytest>=7", "nbformat>=5", "nbclient>=0.8", "ipykernel>=6"]
 gpu = ["cupy-cuda12x>=13"]
-ai = ["scikit-learn>=1.3"]
+ai = ["scikit-learn>=1.3"]   # the AI training-data selection (scripts/censor_train.py)
+
 [project.scripts]
 radar-stap = "radar_stap.cli:main"   # same as python scripts/radar.py
 

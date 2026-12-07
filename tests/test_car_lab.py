@@ -248,3 +248,155 @@ def test_side_motion_is_still_the_default_and_bad_speeds_rejected():
                    speeds_mps=[27.0], log=lambda *a: None)
     with pytest.raises(ValueError):
         inj._velocity(inj.Impairments(motion="sideways"), 1.0, 0.0)
+
+
+def _car_lab_script():
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("car_lab_replay_test", CFG.parents[1] / "scripts" / "car_stap_lab.py")
+    lab = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(lab)
+    return lab
+
+
+def test_viterbi_matches_brute_force_and_cannot_jump():
+    import itertools
+    from radar_stap.ego_speed import viterbi
+    scores = np.array([[0., 4., 0.], [10., 0., 9.], [0., 0., 8.], [0., 2., 4.]])
+    paths = [p for p in itertools.product(range(3), repeat=4) if max(abs(np.diff(p))) <= 1]
+    merit = lambda p: sum(scores[f, s] for f, s in enumerate(p)) - 0.05 * sum(abs(np.diff(p)))
+    best = max(merit(p) for p in paths)
+    assert merit(viterbi(scores, 1)) == pytest.approx(best)
+
+
+def test_speed_v2_noise_and_lost_frames_are_unknown():
+    from radar_stap.ego_speed import EgoSpeed, estimate
+    cc = load_capture_config(CFG)
+    cube = _noise(np.random.default_rng(123), (60, 16, 4, 240))
+    lost = np.zeros(60, bool)
+    lost[20:24] = True
+    r = estimate(cube, cc, lost, est=EgoSpeed(cc), chunk_frames=20)
+    assert np.mean(r["reliable"]) < 0.1
+    assert not r["reliable"][lost].any()
+    assert r["offline"] and len(r["speed_mps"]) == 60
+    assert max(abs(np.diff(r["speed_mps"]))) <= 0.25
+
+
+@pytest.mark.parametrize("speed", [15., 32., 40.])
+def test_speed_v2_recovers_a_visible_ridge_above_wrap(speed):
+    from radar_stap.ego_speed import EgoSpeed, estimate
+    cc = load_capture_config(CFG)
+    # Fixed scene tests the Doppler cue above wrap; migration separately tested below.
+    cube = _forward_clutter(cc, speed, np.random.default_rng(int(speed)), n=1500, frames=30)
+    r = estimate(cube, cc, est=EgoSpeed(cc), chunk_frames=10)
+    assert np.median(abs(r["speed_mps"] - speed)) <= 1.0
+
+
+def test_range_migration_score_prefers_correct_shift():
+    from radar_stap.ego_speed import EgoSpeed
+    cc = load_capture_config(CFG)
+    e = EgoSpeed(cc, angles_deg=np.array([0.]), speeds_mps=np.array([10., 20., 30.]), lag_frames=1)
+    e._idx = np.zeros((3, 1), int)
+    e.valid = np.ones((3, 1), bool)
+    e.shift = np.array([[1.], [2.], [3.]])
+    rng = np.random.default_rng(42)
+    x = rng.normal(size=100)
+    P = np.zeros((4, 1, 1, 100))
+    for f in range(4):
+        P[f, 0, 0] = np.roll(x, -2 * f)
+    assert (np.argmax(e.migration_score(P), axis=1) == 1).all()
+
+
+def test_replay_tracker_confirm_unwrap_gap_and_no_duplicate_assignment():
+    lab = _car_lab_script()
+    tr = lab.ReplayTracker(0.02, 58.)
+    def d(r):
+        return {"range_m": r, "angle_deg": 0., "radial_wrapped_mps": -2.}
+    a = tr.update(0, [d(80.)])[0]
+    b = tr.update(1, [d(78.8)])[0]
+    c = tr.update(2, [d(77.6), d(90.)])
+    assert a["track_id"] == b["track_id"] == c[0]["track_id"]
+    assert c[0]["confirmed"] and c[0]["radial_unwrapped_mps"] == pytest.approx(-60.)
+    assert c[1]["track_id"] != c[0]["track_id"] and not c[1]["confirmed"]
+    assert tr.update(20, [d(50.)])[0]["track_id"] not in {c[0]["track_id"], c[1]["track_id"]}
+
+
+def test_replay_cfar_beam_dedup_and_known_peak():
+    lab = _car_lab_script()
+    P = np.ones((3, 64, 16))
+    P[:, 30, 6] = [1000, 2000, 1000]
+    got = lab.replay_peaks(P, np.arange(64), np.arange(16.) * 3., [-15, 0, 15], 1e-4)
+    assert len(got) == 1 and got[0]["range_m"] == 30 and got[0]["angle_deg"] == 0
+
+
+def test_real_level_and_current_schema():
+    lab = _car_lab_script()
+    assert lab.clutter_level("real") == -np.inf
+    assert "cnrreal" in lab.run_key("highway", -np.inf, 64, "clean", -18)
+    assert lab.RESULTS_SCHEMA == 10
+
+
+def test_replay_runs_all_clean_frames_without_any_injection(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    import radar_stap.ego_speed as ego
+    lab = _car_lab_script()
+    cc = load_capture_config(CFG)
+    cube = np.rint(_noise(np.random.default_rng(99), (4, 16, 4, 240)))
+    cube[1, 3] = 0
+    monkeypatch.setattr(lab, "load_capture_file", lambda *args: (cube, None))
+    monkeypatch.setattr(lab, "inject", lambda *args, **kw: pytest.fail("replay must not inject anything"))
+    monkeypatch.setattr(ego, "estimate", lambda *args, **kw: {"speed_mps": np.full(4, 30.), "reliable": np.zeros(4, bool)})
+    a = SimpleNamespace(live_pfa=1e-4, frame_period=0.02, max_frames=None, output_dir=str(tmp_path),
+                        live_censor="none", censor_model=None, censor_max_fraction=0.25, chunk_frames=2,
+                        methods=["nonadaptive", "jdl", "efa", "pc", "mvdr", "nscm"],
+                        test_range=[20., 30.], doppler_hypotheses=16, num_training=[128], frame_batch=2,
+                        live_beams=[-15., 0., 15.], cfar_ref=4, cfar_guard=2)
+    result = lab.replay_file(a, cc, "test.bin", np, "double")
+    assert result["frames"] == 4 and result["corrupt"] == 1
+    assert set(result["frames_processed_by_method"].values()) == {3}
+    assert not result["injected_cars"] and not result["injected_clutter"]
+    assert (tmp_path / "test" / "real_replay" / "detections.csv").exists()
+
+
+def test_benchmark_then_held_out_ai_end_to_end(tmp_path, monkeypatch):
+    import json
+    import sys
+    sys.path.insert(0, str(CFG.parents[1] / "scripts"))
+    import car_stap_lab as lab
+    import run_ai_experiment as runner
+    import summarize_results as summary
+    cc = load_capture_config(CFG)
+    inputs = []
+    for i in range(4):
+        p = tmp_path / f"bin{i}_Raw_0.bin"
+        raw = _noise(np.random.default_rng(900 + i), (8, 16, 4, 240))
+        assert inj.write_bin(raw, p, cc.adc_format) == 0
+        inputs.append(str(p))
+    baseline, work = tmp_path / "baseline", tmp_path / "ai"
+    common = ["--config", str(CFG), "--inputs", *inputs, "--manifest", str(tmp_path / "manifest.json"),
+              "--backend", "numpy_batched", "--precision", "double", "--scatterers", "100",
+              "--chunk-frames", "4", "--doppler-hypotheses", "16", "--target-snr-db", "-18",
+              "--cnr-db", "real", "20", "--scenarios", "highway", "--methods", "nonadaptive", "pc"]
+    monkeypatch.setattr(lab, "plot", lambda *args: None)
+    assert lab.main([*common, "--output-dir", str(baseline)]) == 0
+    for p in baseline.glob("*/results.json"):
+        result = json.loads(p.read_text())
+        assert result["schema"] == 10 and result["frames_tested"] == 8
+        real = [r for r in result["runs"].values() if not r["added_clutter"]]
+        assert real and all(r["evaluation"]["sigma_clutter_per_element"] == 0 for r in real)
+        assert all(r["frames_tested"] == 8 for r in result["runs"].values())
+        for r in result["runs"].values():
+            assert not any("error" in m for m in r["evaluation"]["methods"].values())
+    assert summary.main(["--dir", str(baseline), "--out", str(tmp_path / "summary.md")]) == 0
+    assert runner.main(["--inputs", *inputs, "--old", str(baseline / "*" / "results.json"),
+                        "--work", str(work), "--storage-root", "none", "--snapshot-cache", "none",
+                        "--stages", "main", "--methods", "pc",
+                        "--collect-chunk-step", "1", "--collect-per-condition", "60"]) == 0
+    assert (work / "comparison.md").exists()
+    status = json.loads((work / "status.json").read_text())
+    assert len(status["units_done"]) == 4  # every recording, each scored by the model NOT trained on it
+    for p in (work / "censor_eval").glob("*/*/results.json"):
+        result = json.loads(p.read_text())
+        assert result["schema"] == 10 and result["frames_tested"] == 8
+    # A second identical call must resume without double-counting observations.
+    assert lab.main([*common, "--output-dir", str(baseline)]) == 0
+    assert all(json.loads(p.read_text())["frames_tested"] == 8 for p in baseline.glob("*/results.json"))

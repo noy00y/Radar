@@ -34,7 +34,7 @@ LABEL = {"clean": "perfect (ceiling)", "contaminated": "none (floor)", "contamin
 METHOD_ORDER = ["nonadaptive", "efa", "jdl", "pc", "mvdr", "nscm"]
 SAME_ARGS = ("seed", "scenarios", "spiky_nu", "cnr_db", "target_snr_db", "deltas", "scatterers", "speed",
              "radar_height", "tilt_up_deg", "test_range", "doppler_hypotheses", "chunk_frames", "texture_cell_deg",
-             "clutter_range_max", "frame_period", "max_frames")
+             "clutter_range_max", "frame_period", "max_frames", "cars", "highway_world")
 
 
 def rec_name(R):
@@ -68,6 +68,12 @@ def main(argv=None) -> int:
     missing = [r for r in recs if r not in old]
     if missing:
         raise SystemExit(f"no old results for {missing} (looked in {a.old})")
+    from car_stap_lab import RESULTS_SCHEMA
+    from summarize_results import merge_states
+    for r in recs:
+        for R in [old[r], *new[r]]:
+            if R.get("schema") != RESULTS_SCHEMA or "accumulators" not in R:
+                raise SystemExit(f"{r}: need schema {RESULTS_SCHEMA} results with exact accumulator states; rerun baseline/evaluation")
     SUBSET_OK = {"scenarios", "spiky_nu", "cnr_db", "target_snr_db"}  # a subset sees the same data (seeded per chunk)
 
     def differs(k, o, n):
@@ -77,6 +83,8 @@ def main(argv=None) -> int:
 
     warn = [f"{r}: {k} old {old[r]['args'].get(k)} != new {R['args'].get(k)}" for r in recs for R in new[r]
             for k in SAME_ARGS if differs(k, old[r]["args"].get(k), R["args"].get(k))]
+    if warn:
+        raise SystemExit("Incompatible benchmark data; refusing to compare:\n" + "\n".join(warn[:20]))
     R0 = new[recs[0]][0]
     cc = load_capture_config(R0["args"]["config"])
     model = capture_model(cc)
@@ -91,13 +99,11 @@ def main(argv=None) -> int:
                     base, pol = split_key(key)
                     if pol not in POLICIES or (src is old[r] and key in new_keys):
                         continue  # a new run wins if it has the same condition
-                    acc = runs.setdefault((base, pol), EvalAccumulator(D, cref))
-                    cg = cells_of(run)
-                    ev = run["evaluation"]
-                    acc.add(ev, ev["frames"], {m: cg["jdl"] if m == "jdl" else cg["main"] for m in ev["methods"]})
+                    k = (base, pol)
+                    runs[k] = merge_states(runs.get(k), src["accumulators"][key])
                     if "censor" in run:
                         cstats.setdefault(pol, []).append(run["censor"])
-        return {k: acc.result() for k, acc in runs.items()}, cstats
+        return {k: EvalAccumulator(D, cref, state=state).result() for k, state in runs.items()}, cstats
 
     # which recordings each selection has finished on (they finish at different times)
     cover = {}

@@ -83,6 +83,33 @@ class Impairments:
     # frame, so with motion="forward" scatterers the car has driven past stay fully visible
     # beside/behind the radar (at positive, receding speeds) and approaching ones keep their far-range weight.
     per_frame_geometry: bool = True
+    # Highway structures (see configs/highway_world.yaml, fitted to the real recordings by
+    # scripts/build_highway_world.py). range_profile_db: ((slant range m, dB), ...) knots, linear in dB,
+    # held flat outside the knots; multiplies every scatterer's power by where it currently is.
+    range_profile_db: tuple | None = None
+    # barriers: ((lateral offset m, height m, dB vs one ground scatterer of the same geometry), ...):
+    # continuous lines of scatterers every barrier_spacing_m along the road (median barrier, guard rail)
+    barriers: tuple = ()
+    barrier_spacing_m: float = 0.25
+    # poles / signs: one every pole_spacing_m (random positions along the road) at a lateral offset
+    # drawn from pole_lateral_m, pole_db above one ground scatterer of the same geometry
+    pole_spacing_m: float | None = None
+    pole_lateral_m: tuple = ()
+    pole_height_m: float = 3.0
+    pole_db: float = 20.0
+    # overhead sign gantries / bridges: one every gantry_spacing_m, a line of scatterers across the road
+    # (+-gantry_halfwidth_m) at gantry_height_m, gantry_db above one ground scatterer of the same geometry
+    gantry_spacing_m: float | None = None
+    gantry_height_m: float = 6.0
+    gantry_halfwidth_m: float = 15.0
+    gantry_db: float = 30.0
+    # receive-channel errors NOT removed by the calibration (applied to the fake clutter and cars):
+    # a static random error per chunk (chan_error_deg / _db rms per channel) plus a random-walk drift
+    # (chan_drift_deg_per_s / _db_per_s rms over one second)
+    chan_error_deg: float = 0.0
+    chan_error_db: float = 0.0
+    chan_drift_deg_per_s: float = 0.0
+    chan_drift_db_per_s: float = 0.0
 
     @classmethod
     def clean(cls, **kw) -> "Impairments":
@@ -198,8 +225,52 @@ def fast_synthesize_xp(scat, cfg, geom, coef, xp, chunk=4000, block=16):
     return out.get() if hasattr(out, "get") else out
 
 
+def range_profile(imp: Impairments, r) -> np.ndarray:
+    """Power multiplier of the fitted range profile (1 if none)."""
+    r = np.asarray(r, float)
+    if not imp.range_profile_db:
+        return np.ones_like(r)
+    k = np.asarray(imp.range_profile_db, float)
+    return 10 ** (np.interp(r, k[:, 0], k[:, 1]) / 10)
+
+
+def geometry_weight(imp: Impairments, geom, pos, r) -> np.ndarray:
+    """Antenna pattern^2 x range falloff x fitted range profile at the given geometry."""
+    return (geom.pattern_gain(pos) ** 2 * (np.maximum(r, 1e-6) / imp.range_min_m) ** (-imp.range_power_exponent)
+            * range_profile(imp, r))
+
+
+def _structures(imp: Impairments, geom, rng):
+    """Barrier lines, poles, gantries: positions (S, 3), power multiplier (S,), kind (1 barrier, 2 pole,
+    3 gantry)."""
+    x0, y0 = float(geom.position[0]), float(geom.position[1])
+    pos, mult, kind = [], [], []
+    for lat, h, rel in imp.barriers:
+        ys = np.arange(0.5, imp.range_max_m, imp.barrier_spacing_m) + rng.uniform(0, imp.barrier_spacing_m)
+        pos.append(np.column_stack([np.full(ys.size, x0 + lat), y0 + ys, np.full(ys.size, h)]))
+        mult.append(np.full(ys.size, 10 ** (rel / 10)))
+        kind.append(np.full(ys.size, 1))
+    if imp.gantry_spacing_m:
+        for yg in rng.uniform(0.5, imp.range_max_m, max(1, int(round(imp.range_max_m / imp.gantry_spacing_m)))):
+            xs = np.arange(-imp.gantry_halfwidth_m, imp.gantry_halfwidth_m + 1e-9, 0.5)
+            pos.append(np.column_stack([x0 + xs, np.full(xs.size, y0 + yg), np.full(xs.size, imp.gantry_height_m)]))
+            mult.append(np.full(xs.size, 10 ** (imp.gantry_db / 10)))
+            kind.append(np.full(xs.size, 3))
+    if imp.pole_spacing_m and imp.pole_lateral_m:
+        m = max(1, int(round(imp.range_max_m / imp.pole_spacing_m)))
+        ys = rng.uniform(0.5, imp.range_max_m, m)
+        lat = rng.choice(np.asarray(imp.pole_lateral_m, float), m) + rng.uniform(-1.0, 1.0, m)
+        pos.append(np.column_stack([x0 + lat, y0 + ys, np.full(m, imp.pole_height_m)]))
+        mult.append(np.full(m, 10 ** (imp.pole_db / 10)))
+        kind.append(np.full(m, 2))
+    if not pos:
+        return np.zeros((0, 3)), np.zeros(0), np.zeros(0, int)
+    return np.concatenate(pos), np.concatenate(mult), np.concatenate(kind)
+
+
 def build_clutter_field(imp: Impairments, cfg, geom, rng):
-    """Static ground scatterers (world positions, complex amplitudes) with heterogeneity, edge, discretes."""
+    """Static scatterers (world positions, complex amplitudes): ground with heterogeneity, edge,
+    discretes, plus optional barrier lines and poles."""
     if imp.range_min_m <= imp.platform_height_m:
         raise ValueError("range_min_m must exceed platform_height_m (slant range below the platform height)")
     n = imp.num_scatterers
@@ -208,13 +279,22 @@ def build_clutter_field(imp: Impairments, cfg, geom, rng):
     rho = np.sqrt(r**2 - imp.platform_height_m**2)
     a = np.deg2rad(az)
     pos = np.column_stack([geom.position[0] + rho * np.sin(a), geom.position[1] + rho * np.cos(a), np.zeros(n)])
-    w = geom.pattern_gain(pos) ** 2 * (r / imp.range_min_m) ** (-imp.range_power_exponent)
+    spos, smult, skind = _structures(imp, geom, rng)
+    kind = np.concatenate([np.zeros(n, int), skind])
+    if spos.size:
+        d = spos - np.asarray(geom.position)[None]
+        pos = np.concatenate([pos, spos])
+        r = np.concatenate([r, np.linalg.norm(d, axis=1)])
+        az = np.concatenate([az, np.degrees(np.arctan2(d[:, 0], d[:, 1]))])
+    w = geometry_weight(imp, geom, pos, r)
     geo0 = w.copy()  # the geometry part alone, for per-frame reweighting
+    ground = kind == 0
+    w = w * np.concatenate([np.ones(n), smult])
     if imp.patch_sigma_db > 0:
         pr = np.floor(r / imp.patch_size_m).astype(int)
         pa = np.floor((az - imp.azimuth_min_deg) / imp.patch_size_deg).astype(int)
         keys, inv = np.unique(pr * 10000 + pa, return_inverse=True)
-        w = w * 10 ** (rng.normal(0.0, imp.patch_sigma_db, keys.size)[inv] / 10)
+        w = np.where(ground, w * 10 ** (rng.normal(0.0, imp.patch_sigma_db, keys.size)[inv] / 10), w)
     if imp.edge_range_m is not None:
         w = np.where(r > imp.edge_range_m, w * 10 ** (imp.edge_step_db / 10), w)
     texture = None
@@ -226,15 +306,17 @@ def build_clutter_field(imp: Impairments, cfg, geom, rng):
         ta = np.floor((az - imp.azimuth_min_deg) / imp.texture_cell_deg).astype(np.int64)
         keys, inv = np.unique(tr * 100000 + ta, return_inverse=True)
         texture = rng.gamma(imp.texture_shape, 1.0 / imp.texture_shape, keys.size)[inv]
+        texture = np.where(ground, texture, 1.0)
         w = w * texture
     p = w / w.sum() * 10 ** (imp.cnr_db / 10)
     disc = np.array([], int)
     if imp.num_discretes > 0:
         disc = rng.choice(n, imp.num_discretes, replace=False)
-        p[disc] = p.mean() * 10 ** (imp.discrete_db / 10)
-    amp = np.sqrt(p) * (rng.standard_normal(n) + 1j * rng.standard_normal(n)) / math.sqrt(2)
+        p[disc] = p[:n].mean() * 10 ** (imp.discrete_db / 10)
+    m = pos.shape[0]
+    amp = np.sqrt(p) * (rng.standard_normal(m) + 1j * rng.standard_normal(m)) / math.sqrt(2)
     return {"positions": pos, "amplitudes": amp, "powers": p, "slant_range_m": r, "azimuth_deg": az,
-            "discretes": disc, "texture": texture, "geometry_weight0": geo0}
+            "discretes": disc, "texture": texture, "geometry_weight0": geo0, "kind": kind}
 
 
 def geometry_reweight(field_: dict, geom, imp: Impairments) -> np.ndarray:
@@ -246,8 +328,10 @@ def geometry_reweight(field_: dict, geom, imp: Impairments) -> np.ndarray:
     the power factor r0 / r_now restores the density the first frame had at the current range, so the
     road's strength does not fade along the chunk (it did: -6.7 dB at 8-20 m over 100 frames)."""
     r = np.maximum(np.linalg.norm(field_["positions"] - np.asarray(geom.position)[None], axis=1), 1e-6)
-    now = geom.pattern_gain(field_["positions"]) ** 2 * (r / imp.range_min_m) ** (-imp.range_power_exponent)
-    now = now * np.asarray(field_["slant_range_m"]) / r  # density compensation
+    now = geometry_weight(imp, geom, field_["positions"], r)
+    # density compensation: ground only (barriers / poles are spaced evenly along the road, not ~ 1/r0)
+    ground = field_.get("kind", np.zeros(r.size, int)) == 0
+    now = np.where(ground, now * np.asarray(field_["slant_range_m"]) / r, now)
     w0 = field_["geometry_weight0"]
     return np.sqrt(np.divide(now, w0, out=np.zeros_like(now), where=w0 > 0))
 
@@ -280,10 +364,13 @@ def _velocity(imp: Impairments, v: float, crab: float) -> list[float]:
 
 
 def inject(cc, real_cube: np.ndarray, imp: Impairments, targets: list[dict] | None = None,
-           static_removal: bool = True, cal=None, speeds_mps=None, log=print, xp=None) -> dict:
+           static_removal: bool = True, cal=None, speeds_mps=None, log=print, xp=None, targets_fn=None) -> dict:
     """real_cube: (frames, chirps, rx, samples) decoded counts. Returns components in counts.
     speeds_mps: optional per-frame platform speed (else imp.platform_speed_mps); jitter is added.
-    xp: array module for the clutter synthesis (cupy = GPU); None = the NumPy reference."""
+    xp: array module for the clutter synthesis (cupy = GPU); None = the NumPy reference.
+    targets_fn: optional callable(frame, radar_position, radar_velocity) -> target dicts for THAT frame (moving
+    traffic, radar_stap.traffic); overrides ``targets``. The per-frame truths are returned in
+    "truth_frames"."""
     rng = np.random.default_rng(imp.seed)
     real = remove_static(real_cube) if static_removal else np.array(real_cube, complex)
     noise_power = float(np.median(np.var(real, axis=(0, 1, 3))))  # complex variance per sample, per RX
@@ -306,13 +393,22 @@ def inject(cc, real_cube: np.ndarray, imp: Impairments, targets: list[dict] | No
     field_ = build_clutter_field(field_imp, cfg0, geom0, rng)
     clutter = np.zeros_like(real)
     tg = np.zeros_like(real)
-    speeds, truth = [], None
+    speeds, truth, truth_frames = [], None, []
+    # channel errors the calibration does not remove (own generator: other random draws are unchanged)
+    crng = np.random.default_rng(imp.seed + 7919)
+    nch = real.shape[2]
+    resid = (10 ** (crng.normal(0, imp.chan_error_db, nch) / 20)
+             * np.exp(1j * np.deg2rad(crng.normal(0, imp.chan_error_deg, nch))))
+    sq = math.sqrt(imp.frame_period_s)
+    drift_ph = np.cumsum(crng.normal(0, imp.chan_drift_deg_per_s * sq, (F, nch)), axis=0)
+    drift_db = np.cumsum(crng.normal(0, imp.chan_drift_db_per_s * sq, (F, nch)), axis=0)
     x = 0.0
     for fr in range(F):
         v = float(base[fr]) + imp.speed_jitter_mps * rng.standard_normal()
         vel = _velocity(imp, v, crab)
         pos = [0.0, x, imp.platform_height_m] if imp.motion == "forward" else [x, 0.0, imp.platform_height_m]
-        cfg = sim_config(cc, pos, vel, imp.depression_deg, targets, seed=imp.seed)
+        tf = targets_fn(fr, pos, vel) if targets_fn is not None else targets
+        cfg = sim_config(cc, pos, vel, imp.depression_deg, tf, seed=imp.seed)
         scene = sim.build_scene(cfg)
         geom = scene.geometry
         los = field_["positions"] - geom.position[None]
@@ -322,19 +418,24 @@ def inject(cc, real_cube: np.ndarray, imp: Impairments, targets: list[dict] | No
         scat = sim.ScattererSet("clutter", field_["positions"], vel_s, amps, field_["powers"], [])
         coef = sim.mixer_amplitude(scat.amplitudes, cfg.radar.mixer_convention)
         Xc = fast_synthesize(scat, cfg, geom, coef) if xp is None else fast_synthesize_xp(scat, cfg, geom, coef, xp)
-        Xt = sim.synthesize(scene.targets, cfg, geom) if targets else np.zeros_like(Xc)
+        Xt = sim.synthesize(scene.targets, cfg, geom) if tf else np.zeros_like(Xc)
         vib = _vibration_phase(imp, cfg, fr, rng, lam)[None, :, None]
         Xc, Xt = Xc * vib, Xt * vib
-        e = chan_err[:, None, None] * scale
+        ef = chan_err * resid * 10 ** (drift_db[fr] / 20) * np.exp(1j * np.deg2rad(drift_ph[fr]))
+        e = ef[:, None, None] * scale
         clutter[fr] = np.transpose(Xc * e, (1, 0, 2))
         tg[fr] = np.transpose(Xt * e, (1, 0, 2))
         if truth is None:
-            truth = [t.as_dict() for t in scene.truths]
+            truth = [t.as_dict() for t in scene.truths] if tf else []
+        if targets_fn is not None:
+            truth_frames.append([{k: t.as_dict()[k] for k in ("name", "range_m", "radial_velocity_mps", "angle_deg", "snr_db")}
+                                 for t in scene.truths] if tf else [])
         speeds.append(v)
         x += v * math.cos(crab) * imp.frame_period_s
         log(f"[inject] frame {fr + 1}/{F}: platform {v:.2f} m/s, x = {x:.2f} m")
     return {"real": real, "clutter": clutter, "targets": tg, "noise_power_counts": noise_power,
-            "truth": truth if targets else [], "platform_speeds_mps": speeds, "impairments": dataclasses.asdict(imp),
+            "truth": truth if (targets or targets_fn) else [], "truth_frames": truth_frames,
+            "platform_speeds_mps": speeds, "impairments": dataclasses.asdict(imp),
             "clutter_field": {k: field_[k] for k in ("slant_range_m", "azimuth_deg", "powers")},
             "discrete_ranges_m": field_["slant_range_m"][field_["discretes"]].tolist()}
 

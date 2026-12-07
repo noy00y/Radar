@@ -1,0 +1,69 @@
+# Highway world: fake clutter shaped like the real recordings (scripts/build_highway_world.py).
+# Lab: --scenarios highway --cnr-db <stress_lab_cnr_db>; the first value is the real level.
+speed_mps: 30.0
+impairments:
+  range_profile_db:
+  - - 5.0
+    - -6.142826010439604
+  - - 15.0
+    - -7.971535233335649
+  - - 25.0
+    - -7.491104699514262
+  - - 35.0
+    - -6.984169409685625
+  - - 45.0
+    - -8.829788283932869
+  - - 55.0
+    - -10.46458220771736
+  - - 65.0
+    - -12.383433310479287
+  - - 75.0
+    - -30.0
+  - - 125.0
+    - -30.0
+  range_power_exponent: 0.0
+  barriers:
+  - - -7.0
+    - 0.8
+    - 20.0
+  - - 9.0
+    - 0.6
+    - 14.0
+  barrier_spacing_m: 0.25
+  pole_spacing_m: 50.0
+  pole_lateral_m:
+  - -7.5
+  - 9.5
+  pole_height_m: 3.0
+  pole_db: 15.0
+  patch_sigma_db: 0.0
+  patch_size_m: 5.0
+  patch_size_deg: 10.0
+  edge_range_m: null
+  num_discretes: 0
+  texture_shape: null
+  crab_deg: 0.5
+  speed_jitter_mps: 0.3
+  vibration_amp_mm: 0.05
+  vibration_hz: 30.0
+  phase_noise_mm: 0.0
+  icm_std_mps: 0.05
+  cnr_db: -8.23
+realistic:
+  cnr_db_raw: -8.23
+  lab_cnr_db: -7.37
+  lab_test_range_m:
+  - 10.0
+  - 100.0
+stress_lab_cnr_db:
+- -7.4
+- 20.0
+- 35.0
+- 50.0
+fit:
+  profile_db_rms: 0.9805309480442433
+  occupancy_decades_rms: 0.18059752437115292
+  targets: 'embedded: survey v2 of bin0-bin11 (Dec 2026), median over recordings'
+  evaluations: 15
+  frames: 24
+  scatterers: 20000

@@ -3,7 +3,9 @@
     python scripts/survey.py
 
 Needs outputs/highway/frame_manifest.json (scripts/select_frames.py: corrupt frames + ego speed per
-frame). Uses every usable frame (not corrupt, moving, ego speed readable). The data are read WITHOUT
+frame). Section 0 (all echoes together vs noise) uses EVERY non-corrupt frame and needs no speed. The
+later sections split stationary from moving, which needs the ego speed, so they use only the frames
+whose speed could be read (above ~104 km/h the radar's speed range wraps and it often can't). The data are read WITHOUT
 the YAML rx_calibration; the calibration check compares none / YAML / estimated-in-the-car itself.
 Measurements and their accuracy (checked on synthetic recordings with known answers): see
 src/radar_stap/survey.py and tests/test_survey.py.
@@ -32,7 +34,7 @@ from radar_stap.adc_loader import load_capture_file  # noqa: E402
 from radar_stap.capture import load_capture_config  # noqa: E402
 from radar_stap.stap_lab import to_snapshots  # noqa: E402
 from radar_stap.storage import check_storage, storage_root  # noqa: E402
-from radar_stap.survey import Survey  # noqa: E402
+from radar_stap.survey import SURVEY_VERSION, Survey  # noqa: E402
 
 USABLE_LABELS = ("moving", "near_wrap")
 
@@ -55,6 +57,10 @@ def survey_file(path, entry, cc, chunk_frames, details_dir, log=print) -> dict:
     for c0 in range(0, F, chunk_frames):
         c1 = min(F, c0 + chunk_frames)
         S.add_raw(cube[c0:c1])
+        ok = np.flatnonzero(~lost[c0:c1]) + c0  # every non-corrupt frame
+        if ok.size:
+            Xa, _ = to_snapshots(cube[ok], cc, None)
+            S.add_all(Xa, ok.tolist())
         idx = np.flatnonzero(usable[c0:c1]) + c0
         if idx.size:
             X, _ = to_snapshots(cube[idx], cc, None)  # no calibration: the survey judges it
@@ -62,7 +68,7 @@ def survey_file(path, entry, cc, chunk_frames, details_dir, log=print) -> dict:
     out = S.summary()
     vals, cnt = np.unique(label, return_counts=True)
     out["recording"] = Path(path).name
-    out["frames"] = {"total": int(F), "usable": int(usable.sum()), "corrupt": int(lost.sum()),
+    out["frames"] = {"total": int(F), "usable": int(usable.sum()), "not_corrupt": int((~lost).sum()), "corrupt": int(lost.sum()),
                      "labels": {str(v): int(c) for v, c in zip(vals, cnt)}}
     det = S.details()
     st = S.acc["strong"]
@@ -95,6 +101,8 @@ def fmt(x, spec=".1f"):
         return "-"
     if isinstance(x, (list, tuple)):
         return " / ".join(fmt(v, spec) for v in x)
+    if isinstance(x, float) and x <= -100.0:
+        return "none"  # nothing measurable above the noise
     return format(x, spec)
 
 
@@ -103,10 +111,35 @@ def report(results: dict, pooled: dict) -> str:
     g = lambda r, *ks: _get(results[r], ks)  # noqa: E731
     L = ["# Survey of the real recordings", "",
          "All levels are per receive channel, in dB relative to the measured noise of one (range, speed) cell.",
-         "Stationary = everything that stands still in the world (road, rails, poles, signs, bridges).", "",
-         "## 1. Frames and noise", "",
-         "| recording | frames used / total | corrupt | ego speed median (min-max) m/s | noise dB | ADC clipped |",
-         "|---|---|---|---|---|---|"]
+         "'none' = nothing measurable above the noise.", "",
+         "## 0. ALL echoes together vs noise (every non-corrupt frame, no speed needed)", "",
+         "Everything that reflects (road, barriers, poles, signs, cars, windshield leakage) counted as one. "
+         "'Echo' = its power per receive channel over the noise. 'Cells' = (range, speed, beam) cells where a "
+         "car could be; the % of them where echoes stand >= 6 / 10 dB over the noise (noise alone: 1.8% / 0.005%). "
+         "May read up to ~1 dB low (see survey.py).", "",
+         "| recording | frames used / total | noise dB | echo median dB | echo p10 / p90 dB | cells >= 6 dB | cells >= 10 dB |",
+         "|---|---|---|---|---|---|---|"]
+    for r in names:
+        ae = g(r, "all_echoes") or {}
+        oc = ae.get("occupancy_pct", {})
+        L.append(f"| {r} | {ae.get('frames_used', 0)} / {g(r, 'frames', 'total')} | {fmt(ae.get('noise_db'))} | "
+                 f"{fmt(ae.get('enr_db_median'))} | {fmt(ae.get('enr_db_p10_p90'))} | {fmt(oc.get('>= 6 dB'), '.2f')}% | "
+                 f"{fmt(oc.get('>= 10 dB'), '.2f')}% |")
+    prof0 = (g(names[0], "all_echoes", "enr_db_by_range") or {})
+    if prof0:
+        L += ["", "Echo by range (dB over noise):", "", "| recording | " + " | ".join(prof0) + " |", "|" + "---|" * (1 + len(prof0))]
+        for r in names:
+            p = g(r, "all_echoes", "enr_db_by_range") or {}
+            L.append(f"| {r} | " + " | ".join(fmt(p.get(k)) for k in prof0) + " |")
+        L += ["", "% of cells >= 10 dB over noise, by range:", "", "| recording | " + " | ".join(prof0) + " |",
+              "|" + "---|" * (1 + len(prof0))]
+        for r in names:
+            p = g(r, "all_echoes", "occupancy_10db_pct_by_range") or {}
+            L.append(f"| {r} | " + " | ".join(fmt(p.get(k), '.2f') for k in prof0) + " |")
+    L += ["", "## 1. Frames whose car speed could be read (needed only for sections 2-4)", "",
+          "Stationary = everything that stands still in the world (road, barriers, poles, signs, bridges).", "",
+          "| recording | speed-readable frames / total | corrupt | ego speed median (min-max) m/s | noise dB (cross-check of section 0) | ADC clipped |",
+          "|---|---|---|---|---|---|"]
     for r in names:
         e = g(r, "ego_speed_mps") or {}
         L.append(f"| {r} | {g(r, 'frames', 'usable')} / {g(r, 'frames', 'total')} | {g(r, 'frames', 'corrupt')} | "
@@ -203,10 +236,14 @@ def main(argv=None) -> int:
     files = sorted({p for g in a.inputs for p in glob.glob(g)}, key=lambda p: (len(Path(p).name), Path(p).name))
     if not files:
         raise SystemExit(f"no recordings match {a.inputs}")
+    make = (f'python scripts/select_frames.py --config {a.config} --inputs "{" ".join(a.inputs)}" '
+            f"--output {a.manifest}")
     if not Path(a.manifest).exists():
-        raise SystemExit(f"{a.manifest} not found: run python scripts/select_frames.py --config {a.config} "
-                         f"--inputs {' '.join(a.inputs)} first")
-    man = {Path(e["file"]).name: e for e in json.loads(Path(a.manifest).read_text())["files"]}
+        raise SystemExit(f"{a.manifest} not found. Make it with:\n  {make}")
+    try:
+        man = {Path(e["file"]).name: e for e in json.loads(Path(a.manifest).read_text())["files"]}
+    except (ValueError, KeyError, TypeError):
+        raise SystemExit(f"{a.manifest} is empty or not a frame manifest. Delete it and make it with:\n  {make}")
     missing = [Path(f).name for f in files if Path(f).name not in man]
     if missing:
         raise SystemExit(f"{missing} not in {a.manifest}: re-run scripts/select_frames.py on them")
@@ -221,8 +258,10 @@ def main(argv=None) -> int:
     for f in files:
         j = out / f"{Path(f).stem}.json"
         if j.exists() and (details / f"{Path(f).stem}.npz").exists() and not a.force:
-            results[Path(f).name] = json.loads(j.read_text())
-            continue
+            old = json.loads(j.read_text())
+            if old.get("survey_version") == SURVEY_VERSION:  # older survey versions are redone automatically
+                results[Path(f).name] = old
+                continue
         r = survey_file(f, man[Path(f).name], cc, a.chunk_frames, details)
         j.write_text(json.dumps(r, indent=1))
         results[Path(f).name] = r

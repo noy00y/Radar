@@ -48,7 +48,9 @@ from radar_stap.adc_loader import load_capture_file  # noqa: E402
 from radar_stap.angle_processing import direction_from_angles  # noqa: E402
 from radar_stap.capture import load_capture_config  # noqa: E402
 from radar_stap.frame_select import scan_file, to_json  # noqa: E402
+from radar_stap.highway_world import HARD, WORLD_SCENARIOS, load_world, world_impairments  # noqa: E402
 from radar_stap.inject import Impairments, inject  # noqa: E402
+from radar_stap.traffic import COMPOSITION, frame_targets, make_traffic, traffic_cells  # noqa: E402
 from radar_stap.stap import build_method  # noqa: E402
 from radar_stap.stap_lab import (EvalAccumulator, JointDomainLocalized, capture_model, evaluate,  # noqa: E402
                                  to_snapshots)
@@ -121,12 +123,13 @@ def target_cells(snaps_t, W_na, targets, raxis, test_bins):
 # 6: fake-car strength swept (--target-snr-db, one run per strength, in the key)
 # 7: clean policy learns from the data WITHOUT the fake cars (was: car range bins removed, sidelobes left);
 #    every frame of a chunk solved at once from running sums, scoring on the GPU
-RESULTS_SCHEMA = 7
+RESULTS_SCHEMA = 10  # 10: raw-only baseline, hard highway, long-chunk traffic fix; do not mix older results
 
 
 def run_key(scen: str, cnr: float, num_training: int, policy: str, snr: float | None = None) -> str:
     s = "" if snr is None else f"_snr{snr:g}"
-    return f"{scen}_cnr{cnr:g}{s}_nt{num_training}_{policy}"
+    level = "real" if cnr == float("-inf") else f"{cnr:g}"
+    return f"{scen}_cnr{level}{s}_nt{num_training}_{policy}"
 
 
 def training_mask(valid: np.ndarray, cell_info: list, raxis, half_width: int = 2) -> np.ndarray:
@@ -164,6 +167,11 @@ def spikiness(clutter_snaps: np.ndarray, test_bins, half_window: int = 10) -> di
             "top5pct_power_share": float(np.sort(x)[::-1][:max(1, x.size // 20)].sum() / x.sum())}
 
 
+def clutter_level(s: str) -> float:
+    """--cnr-db value: a number (dB), or 'real' = NO fake clutter (the real recording's own clutter only)."""
+    return float("-inf") if str(s).lower() in ("real", "none") else float(s)
+
+
 def expand_scenarios(names, nus):
     out = []
     for n in names:
@@ -176,6 +184,8 @@ def scenario_impairments(name: str, speed: float, a, nu: float | None = None) ->
                   range_min_m=5.0, range_max_m=a.clutter_range_max, frame_period_s=a.frame_period,
                   cnr_db=30.0, motion="forward", azimuth_min_deg=-80.0, azimuth_max_deg=80.0,
                   num_scatterers=a.scatterers, seed=a.seed)
+    if name in WORLD_SCENARIOS:  # shaped like the real recordings (configs/highway_world.yaml); hard = + HARD
+        return world_impairments(load_world(getattr(a, "highway_world", None)), hard=name == "highway_hard", **common)
     if name == "clean":
         return Impairments.clean(**common)
     if name == "spiky":
@@ -217,6 +227,10 @@ def plot(results: dict, out_dir: Path):
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--config", required=True)
+    ap.add_argument("--live", action="store_true", help="offline replay: REAL bins only, no injections; output candidate tracks, not verified vehicle classifications")
+    ap.add_argument("--live-beams", nargs="+", type=float, default=[-30, -15, 0, 15, 30])
+    ap.add_argument("--live-pfa", type=float, default=1e-5)
+    ap.add_argument("--live-censor", choices=["none", "gip", "gip_tuned", "ai"], default="none")
     ap.add_argument("--manifest", default="outputs/highway/frame_manifest.json",
                     help="per-frame lost-chirp flags (scripts/select_frames.py); built automatically if missing")
     ap.add_argument("--inputs", nargs="+", required=True, help="capture files, globs allowed; every frame is used")
@@ -241,19 +255,31 @@ def main(argv=None) -> int:
                     help="test frames solved together on the GPU (lower it if the GPU runs out of memory)")
     ap.add_argument("--cfar-ref", type=int, default=16, help="CA-CFAR reference cells per side")
     ap.add_argument("--cfar-guard", type=int, default=2, help="CA-CFAR guard cells per side")
-    ap.add_argument("--test-range", type=float, nargs=2, default=[30.0, 100.0])
+    ap.add_argument("--test-range", type=float, nargs=2, default=None,
+                    help="default: the world's (10-100 m, where the real clutter is) for highway-only runs, else 30 100")
     ap.add_argument("--methods", nargs="+", default=["nonadaptive", "jdl", "efa", "pc", "mvdr", "nscm"])
-    ap.add_argument("--scenarios", nargs="+", default=["clean", "impaired", "spiky"],
-                    choices=["clean", "impaired", "spiky"])
+    ap.add_argument("--scenarios", nargs="+", default=["highway", "highway_hard"],
+                    choices=["highway", "highway_hard", "clean", "impaired", "spiky"],
+                    help="highway = fake clutter shaped like the real recordings (scripts/build_highway_world.py); "
+                         "highway_hard = the same + gantries, a clutter edge, clutter motion, channel errors "
+                         "(radar_stap.highway_world.HARD); clean / impaired / spiky = the older generic roads")
+    ap.add_argument("--highway-world", default=None, help="fitted world (default configs/highway_world.yaml)")
+    ap.add_argument("--cars", default="traffic", choices=["traffic", "boresight"],
+                    help="traffic = realistic moving, flickering cars in real lanes (radar_stap.traffic), "
+                         "strength given at 50 m; boresight = the old fixed cars straight ahead at --deltas")
     ap.add_argument("--spiky-nu", type=float, nargs="+", default=[1.0, 0.3, 0.1],
                     help="K-distribution shape per resolution cell for the spiky scenario (smaller = spikier)")
     ap.add_argument("--texture-cell-deg", type=float, default=30.0, help="texture cell width (about one beamwidth)")
-    ap.add_argument("--cnr-db", type=float, nargs="+", default=[20.0, 30.0, 40.0],
-                    help="clutter / real power per element over the processed range")
-    ap.add_argument("--speed", type=float, default=27.78, help="platform speed m/s (100 km/h)")
-    ap.add_argument("--target-snr-db", type=float, nargs="+", default=[-25.0, -22.0, -19.0],
-                    help="fake-car strengths, per raw sample vs real power; one run per value "
-                         "(default: half, equal and double the power of -22 dB)")
+    ap.add_argument("--cnr-db", type=clutter_level, nargs="+", default=None,
+                    help="fake clutter / real power per element over the test range; 'real' = no fake clutter "
+                         "(your recordings + fake cars only). Default for highway runs: real 20 35 50; "
+                         "otherwise 20 30 40")
+    ap.add_argument("--speed", type=float, default=None,
+                    help="platform speed m/s. Default: the world's (30 m/s) for highway-only runs, else 27.78")
+    ap.add_argument("--target-snr-db", type=float, nargs="+", default=None,
+                    help="fake-car strengths, per raw sample vs real power; one run per value. Default: traffic "
+                         "-21 -18 -15 dB at 50 m (the real cars' median, ~19.5 dB in the survey, is ~-18 dB here); "
+                         "boresight -25 -22 -19")
     ap.add_argument("--deltas", type=float, nargs="+", default=DEFAULT_DELTAS,
                     help="target radial speed relative to the boresight clutter (m/s)")
     ap.add_argument("--radar-height", type=float, default=1.13)
@@ -282,6 +308,19 @@ def main(argv=None) -> int:
     ap.add_argument("--collect-per-condition", type=int, default=150,
                     help="collect mode: car snapshots kept per chunk and condition (plus twice as many car-free)")
     a = ap.parse_args(argv)
+    hw_only = set(a.scenarios) <= set(WORLD_SCENARIOS)
+    world = load_world(a.highway_world) if set(a.scenarios) & set(WORLD_SCENARIOS) else None
+    if a.speed is None:
+        a.speed = float(world["speed_mps"]) if hw_only else 27.78
+    if a.cnr_db is None:
+        # 'real' first: the recordings already hold the real clutter, so adding a fitted copy would double it
+        a.cnr_db = [float("-inf")] + [float(c) for c in world["stress_lab_cnr_db"][1:]] if hw_only else [20.0, 30.0, 40.0]
+    if a.target_snr_db is None:
+        a.target_snr_db = [-21.0, -18.0, -15.0] if a.cars == "traffic" else [-25.0, -22.0, -19.0]
+    if a.test_range is None:
+        a.test_range = [float(x) for x in world["realistic"]["lab_test_range_m"]] if hw_only else [30.0, 100.0]
+    if world is not None and abs(a.speed - float(world["speed_mps"])) > 0.5:
+        print(f"note: --speed {a.speed} differs from the highway world's {world['speed_mps']} m/s")
     pols = [p for p in a.training_policy if p == "clean"]
     if "contaminated" in a.training_policy:
         pols += ["contaminated" if c == "none" else f"contaminated_{c}" for c in a.censor]
@@ -296,6 +335,10 @@ def main(argv=None) -> int:
     files = sorted({p for g in a.inputs for p in glob.glob(g)}, key=lambda p: (len(Path(p).name), Path(p).name))
     if not files:
         raise SystemExit(f"no input files match {a.inputs}")
+    if a.live:
+        for path in files:
+            replay_file(a, cc, path, xp, precision)
+        return 0
     manifest = ensure_manifest(a.manifest, files, a.config, cc)
     print(f"backend: {backend_used} ({precision}), {len(files)} files, every frame except lost-chirp ones, "
           f"chunks of {a.chunk_frames}, {a.doppler_hypotheses} Doppler hypotheses, training {n_trains} x {tfr} frames, "
@@ -329,10 +372,21 @@ def run_file(a, cc, path, entry, xp, backend_used, precision, n_trains, tfr) -> 
              for pol in a.policies]
     sig = {"schema": RESULTS_SCHEMA, "frames": nF, "chunk_frames": a.chunk_frames, "seed": a.seed,
            "keys": sorted(run_key(s, c, nt, p, snr) for s, _, _ in scens for c, snr, nt, p in conds),
-           "methods": list(a.methods), "doppler_hypotheses": a.doppler_hypotheses,
+           "methods": list(a.methods), "doppler_hypotheses": a.doppler_hypotheses, "cars": a.cars,
            "collect": bool(a.collect_dir), "censor_max_fraction": a.censor_max_fraction,
            "censor_model": ([str(a.censor_model), Path(a.censor_model).stat().st_mtime]
                             if {"ai", "gip_tuned"} & set(a.censor) and Path(a.censor_model).exists() else None)}
+    # Resume is valid only for the same physical data, world, calibration and censor settings.
+    import hashlib
+    physical = {k: vars(a).get(k) for k in ("speed", "scatterers", "radar_height", "tilt_up_deg", "test_range",
+                "deltas", "texture_cell_deg", "clutter_range_max", "frame_period", "cfar_ref", "cfar_guard",
+                "collect_chunk_step", "collect_per_condition")}
+    physical["config_sha256"] = hashlib.sha256(Path(a.config).read_bytes()).hexdigest()
+    physical["world"] = load_world(a.highway_world) if set(a.scenarios) & set(WORLD_SCENARIOS) else None
+    physical["hard_defaults"] = HARD
+    physical["lost"] = lost.tolist()
+    physical["input"] = [str(Path(path).resolve()), Path(path).stat().st_size, Path(path).stat().st_mtime_ns]
+    sig["physical"] = physical
     prog = json.loads(prog_path.read_text()) if prog_path.exists() else None
     if prog is not None and prog.get("signature") != sig:
         print(f"[{name}] settings differ from the saved progress: starting this file again")
@@ -354,6 +408,13 @@ def run_file(a, cc, path, entry, xp, backend_used, precision, n_trains, tfr) -> 
                                          "deltas", "chunk_frames", "max_frames", "texture_cell_deg",
                                          "clutter_range_max", "frame_period", "config")}
         csig["injected_car_db"] = float(a.target_snr_db[0])
+        csig["schema"] = RESULTS_SCHEMA
+        csig["config_sha256"] = physical["config_sha256"]
+        csig["cars"] = a.cars
+        csig["scenarios"] = list(a.scenarios)
+        if set(a.scenarios) & set(WORLD_SCENARIOS):
+            wd = load_world(a.highway_world)
+            csig["highway_world"] = {"impairments": wd.get("impairments"), "hard": {**HARD, **(wd.get("hard") or {})}}
         sig_path = Path(a.snapshot_cache) / "signature.json"
         if sig_path.exists() and json.loads(sig_path.read_text()) != csig:
             raise SystemExit(f"{sig_path}: cached snapshots were made with different settings; use another "
@@ -370,7 +431,10 @@ def run_file(a, cc, path, entry, xp, backend_used, precision, n_trains, tfr) -> 
     snr_ref = float(a.target_snr_db[0])  # cars are injected once at this strength and rescaled (exact: linear)
     targets = make_targets(*a.test_range, snr_ref, a.deltas, a.speed, 0.0, a.radar_height, vmax)
     (out_dir / "targets_truth.json").write_text(json.dumps(
-        {"frames": nF, "strengths_db": list(a.target_snr_db), "injected_at_db": snr_ref, "targets": targets}, indent=1))
+        {"frames": nF, "strengths_db": list(a.target_snr_db), "injected_at_db": snr_ref, "cars": a.cars,
+         "targets": targets if a.cars == "boresight" else
+         {"composition": list(COMPOSITION), "strength_at_m": 50.0, "note": "new random traffic per chunk (seeded)"}},
+        indent=1))
     pv = [0.0, a.speed * math.cos(math.radians(a.tilt_up_deg)), -a.speed * math.sin(math.radians(a.tilt_up_deg))]
     gpu = xp if backend_used == "cupy" else None  # clutter synthesis on the GPU as well
     print(f"[{name}] {nF} frames: {int((~lost).sum())} tested, {int(lost.sum())} corrupt (lost chirp) left out, "
@@ -385,6 +449,12 @@ def run_file(a, cc, path, entry, xp, backend_used, precision, n_trains, tfr) -> 
         bad = [f - lo for f in range(lo, hi) if lost[f]]
         good = [f - lo for f in range(lo, hi) if not lost[f]]
         collect_buf = []
+        tfn, car_names = None, None
+        if a.cars == "traffic":  # the SAME traffic on every road of this chunk
+            cars = make_traffic(np.random.default_rng(a.seed + 1000 * ci + 7), a.speed, hi - lo, a.frame_period,
+                                a.test_range, snr_ref, a.radar_height)
+            car_names = [c.name for c in cars]
+            tfn = (lambda fr, pos, vel, cars=cars: frame_targets(cars, fr, a.frame_period, pos, vel))  # noqa: E731
         for scen, kind, tex_nu in (scens if tests else []):
             imp = dataclasses.replace(scenario_impairments(kind, a.speed, a, tex_nu), seed=a.seed + 1000 * ci)
             t0 = time.time()
@@ -394,11 +464,12 @@ def run_file(a, cc, path, entry, xp, backend_used, precision, n_trains, tfr) -> 
             if cf is not None and cf.exists() and cr.exists():
                 z = np.load(cf)
                 sn, sc, st = np.load(cr), z["sc"], z["st"]
-                comp = {"impairments": json.loads(str(z["impairments"]))}
+                comp = {"impairments": json.loads(str(z["impairments"])),
+                        "truth_frames": json.loads(str(z["truth_frames"])) if "truth_frames" in z.files else []}
                 _, raxis = to_snapshots(cube[lo:lo + 1], cc, cc.rx_calibration)
             else:
                 comp = inject(cc, cube[lo:hi], imp, [{k: t[k] for k in SIM_TARGET_KEYS} for t in targets],
-                              static_removal=False, log=lambda *x: None, xp=gpu)
+                              static_removal=False, log=lambda *x: None, xp=gpu, targets_fn=tfn)
                 sn, raxis = to_snapshots(comp["real"], cc, cc.rx_calibration)
                 sc, _ = to_snapshots(comp["clutter"], cc, cc.rx_calibration)
                 st, _ = to_snapshots(comp["targets"], cc, cc.rx_calibration)
@@ -410,7 +481,8 @@ def run_file(a, cc, path, entry, xp, backend_used, precision, n_trains, tfr) -> 
                         np.save(tmp, sn)
                         tmp.replace(cr)
                     tmp = cf.with_name(cf.stem + ".tmp.npz")
-                    np.savez(tmp, sc=sc, st=st, impairments=json.dumps(comp["impairments"]))
+                    np.savez(tmp, sc=sc, st=st, impairments=json.dumps(comp["impairments"]),
+                             truth_frames=json.dumps(comp.get("truth_frames", [])))
                     tmp.replace(cf)
             t_inj = time.time() - t0
             valid = (raxis.range_m >= cc.processing.range_min_m) & (raxis.range_m <= cc.processing.range_max_m)
@@ -423,6 +495,14 @@ def run_file(a, cc, path, entry, xp, backend_used, precision, n_trains, tfr) -> 
                 real_amb = snapshot_features(sn, S_main, valid, xp=cxp)[..., -1] > 10.0
             cells, cell_info = {}, {}
             for grid_name, grid in (("main", nu), ("jdl", nu_j)):
+                if a.cars == "traffic":  # per frame, from each car's true range and radial speed
+                    pf = traffic_cells(comp["truth_frames"], car_names, raxis.range_m, test_bins, model.velocity_of(grid),
+                                       range_doppler_s=w.carrier_frequency_hz / w.chirp_slope_hz_per_s)[:, tests, :]
+                    cells[grid_name] = pf
+                    cell_info[grid_name] = [{"name": n, "scored_frames": int(((pf[k, :, 0] >= 0) & (pf[k, :, 2] == 1)).sum()),
+                                             "in_window_frames": int((pf[k, :, 0] >= 0).sum())}
+                                            for k, n in enumerate(car_names)]
+                    continue
                 W_na = build_method("nonadaptive", model, cc.stap).weights(None, model.steering(look, grid), grid).W
                 cells[grid_name], cell_info[grid_name] = target_cells(st[tests], W_na, targets, raxis, test_bins)
             common = dict(cfar_ref=a.cfar_ref, cfar_guard=a.cfar_guard, log=lambda *x: None, backend=xp,
@@ -432,7 +512,7 @@ def run_file(a, cc, path, entry, xp, backend_used, precision, n_trains, tfr) -> 
             for cnr, snr, nt, pol in conds:
                 groups.setdefault((cnr, nt, pol), []).append(snr)
             for (cnr, nt, pol), snrs in groups.items():
-                g = math.sqrt(10 ** (cnr / 10) / cnr0)
+                g = 0.0 if cnr == float("-inf") else math.sqrt(10 ** (cnr / 10) / cnr0)
                 base = {"noise": sn, "clutter": sc * g}
                 base["train"] = base["noise"] + base["clutter"]  # the same data WITHOUT the fake cars
                 methods = {m: build_method(m, model, cc.stap, noise_level=noise_el, platform_velocity_mps=pv)
@@ -504,6 +584,7 @@ def run_file(a, cc, path, entry, xp, backend_used, precision, n_trains, tfr) -> 
                         prog["acc"][key] = acc.state()
                         info = prog["info"].setdefault(key, {
                             "scenario": scen, "texture_shape": tex_nu, "cnr_db": cnr, "target_snr_db": snr,
+                             "added_clutter": cnr != float("-inf"),
                             "num_training": nt, "training_frames": tfr, "training_policy": pol,
                             "training_data": "without the fake cars" if pol == "clean" else "with the fake cars",
                             "impairments": comp["impairments"], "target_cells": cell_info,
@@ -535,7 +616,8 @@ def run_file(a, cc, path, entry, xp, backend_used, precision, n_trains, tfr) -> 
     results = {"schema": RESULTS_SCHEMA, "input": str(path), "frames_in_file": nF,
                "frames_tested": int((~lost).sum()), "frames_corrupt_left_out": int(lost.sum()),
                "corrupt_frames": np.flatnonzero(lost).tolist(), "chunks": len(chunks), "backend": backend_used,
-               "precision": precision, "args": vars(a), "runs": {}}
+               "precision": precision, "args": vars(a), "runs": {}, "accumulators": prog["acc"],
+               "physical_signature": physical}
     for key, state in prog["acc"].items():
         ev = EvalAccumulator(D, a.cfar_ref, state=state).result()
         info = dict(prog["info"][key])
@@ -553,6 +635,167 @@ def run_file(a, cc, path, entry, xp, backend_used, precision, n_trains, tfr) -> 
     plot(results, out_dir)
     print(f"[{name}] done in {time.time() - t_file:.0f} s -> {res_path}", flush=True)
     return res_path
+
+
+class ReplayTracker:
+    """Offline candidate association, NOT a vehicle classifier. Doppler is unwrapped against measured
+    range migration after two observations; ambiguous early estimates remain wrapped. Tracks need
+    three hits to be confirmed. Constant-range-rate prediction, one detection per track per frame."""
+    def __init__(self, period, velocity_period, max_gap=5):
+        self.T, self.period, self.gap = period, velocity_period, max_gap
+        self.active, self.next_id = [], 1
+
+    def update(self, frame, detections):
+        from scipy.optimize import linear_sum_assignment
+
+        self.active = [t for t in self.active if frame - t["last"] <= self.gap]
+        cost = np.full((len(self.active), len(detections)), 1e6)
+        for i, t in enumerate(self.active):
+            dt = (frame - t["last"]) * self.T
+            for j, d in enumerate(detections):
+                dr = abs(d["range_m"] - (t["range"] + t["rate"] * dt))
+                dv = abs((d["radial_wrapped_mps"] - t["wrapped"] + self.period / 2) % self.period - self.period / 2)
+                da = abs(d["angle_deg"] - t["angle"])
+                if dr <= 3.0 + 80 * dt and dv <= 6 and da <= 25:
+                    cost[i, j] = dr / (3 + 80 * dt) + dv / 6 + da / 25
+        pairs = [(int(i), int(j)) for i, j in zip(*linear_sum_assignment(cost)) if cost[i, j] < 1e5] if cost.size else []
+        assigned = {j for _, j in pairs}
+        for j, d in enumerate(detections):
+            pair = next((i for i, jj in pairs if jj == j), None)
+            if pair is None:
+                t = {"id": self.next_id, "first": frame, "last": frame, "hits": 0, "range": d["range_m"],
+                     "wrapped": d["radial_wrapped_mps"], "rate": d["radial_wrapped_mps"], "angle": d["angle_deg"]}
+                self.next_id += 1
+                self.active.append(t)
+            else:
+                t = self.active[pair]
+            if j in assigned:
+                rate = (d["range_m"] - t["range"]) / ((frame - t["last"]) * self.T)
+                t["rate"] = rate if t["hits"] == 1 else 0.7 * t["rate"] + 0.3 * rate
+            t.update(last=frame, range=d["range_m"], wrapped=d["radial_wrapped_mps"], angle=d["angle_deg"], hits=t["hits"] + 1)
+            vr = d["radial_wrapped_mps"]
+            if t["hits"] >= 3:
+                vr += self.period * round((t["rate"] - vr) / self.period)
+            d.update(track_id=t["id"], track_hits=t["hits"], confirmed=t["hits"] >= 3,
+                     radial_unwrapped_mps=vr if t["hits"] >= 3 else None)
+        return detections
+
+
+def replay_peaks(power, ranges, velocities, angles, pfa, ref=16, guard=2):
+    """CFAR per beam with range/Doppler local maxima, then suppress duplicates across beams.
+    Nominal Pfa is PER CELL, not a calibrated scene/track false-alarm rate."""
+    from scipy.ndimage import maximum_filter
+    from radar_stap.stap_lab import ca_cfar_statistic, cfar_alpha
+
+    T, n = ca_cfar_statistic(power, ref, guard)
+    local = maximum_filter(power, size=(1, 3, 3), mode="wrap")
+    mask = (T > cfar_alpha(n, pfa)[None, :, None]) & (power >= local)
+    inds = np.argwhere(mask)
+    order = sorted(inds.tolist(), key=lambda q: float(T[tuple(q)]), reverse=True)
+    out, span = [], len(velocities) * abs(velocities[1] - velocities[0])
+    for a, b, j in order:
+        rr, vr, angle = float(ranges[b]), float(velocities[j]), float(angles[a])
+        if any(abs(rr - d["range_m"]) < 1.5 and abs((vr - d["radial_wrapped_mps"] + span / 2) % span - span / 2) < 4
+               and abs(angle - d["angle_deg"]) <= 30 for d in out):
+            continue
+        out.append({"range_m": rr, "radial_wrapped_mps": vr, "angle_deg": angle,
+                    "cfar_ratio_db": float(10 * np.log10(max(T[a, b, j], 1e-30)))})
+    return out
+
+
+def replay_file(a, cc, path, xp, precision):
+    """REAL data only. No simulator/answer key used. Offline speed -> multi-look STAP -> CFAR ->
+    candidate tracks. Absolute radial motion is withheld if ego speed or Doppler unwrap is unknown.
+    Candidate tracks are not proof of cars: no labels/video exist to measure real-car precision/recall."""
+    import csv
+    from radar_stap.batched import run_adaptive_frames
+    from radar_stap.censor import build_censor, snapshot_features
+    from radar_stap.ego_speed import EgoSpeed, estimate
+    from radar_stap.frame_select import lost_chirp_frames
+
+    if not 0 < a.live_pfa < 1 or a.frame_period <= 0:
+        raise ValueError("live-pfa must be in (0,1), frame-period positive")
+    fmt = dataclasses.replace(cc.adc_format, num_frames=None)
+    cube, _ = load_capture_file(path, fmt, cc.allow_partial_final_frame, a.max_frames)
+    lost, _ = lost_chirp_frames(cube)
+    ego = estimate(cube, cc, lost, est=EgoSpeed(cc, frame_period_s=a.frame_period))
+    folder = Path(a.output_dir) / Path(path).stem / "real_replay"
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / "ego_speed.json").write_text(json.dumps({k: v.tolist() if isinstance(v, np.ndarray) else v for k, v in ego.items()}))
+    model = capture_model(cc)
+    D, half = model.num_channels * model.num_loops, cc.stap.training_frames // 2
+    censor = None if a.live_censor == "none" else build_censor(a.live_censor, D, a.censor_model, a.censor_max_fraction, xp=np)
+    if censor is not None and Path(path).stem in censor.info.get("trained_on", []):
+        raise ValueError("replay recording was used to train this censor: use its held-out fold's model")
+    all_rows, counts = [], {}
+    for name in a.methods:
+        tracker = None
+        used = 0
+        for c0 in range(0, len(cube), a.chunk_frames):
+            c1 = min(len(cube), c0 + a.chunk_frames)
+            lo, hi = max(0, c0 - half), min(len(cube), c1 + half)
+            tests = [f - lo for f in range(c0, c1) if not lost[f]]
+            if not tests:
+                continue
+            sn, ra = to_snapshots(cube[lo:hi], cc, cc.rx_calibration)
+            valid = (ra.range_m >= cc.processing.range_min_m) & (ra.range_m <= cc.processing.range_max_m)
+            tb = np.flatnonzero(valid & (ra.range_m >= a.test_range[0]) & (ra.range_m <= a.test_range[1]))
+            nu = model.doppler_grid(cc.adc_format.chirps_per_frame if name == "jdl" else a.doppler_hypotheses)
+            velocities = model.velocity_of(nu)
+            period = len(nu) * abs(velocities[1] - velocities[0])
+            tracker = tracker or ReplayTracker(a.frame_period, period)
+            keep = None
+            if censor is not None:
+                S0 = model.steering(direction_from_angles(0), nu)
+                keep = censor.keep_from_features(snapshot_features(sn, S0, valid), valid)
+            planes = []
+            for angle in a.live_beams:
+                look = direction_from_angles(angle)
+                noise = float(np.median(np.mean(np.abs(sn[:, tb]) ** 2, axis=-1)))
+                method = (JointDomainLocalized(model, look, noise_level=noise, forward_backward=cc.stap.forward_backward)
+                          if name == "jdl" else build_method(name, model, cc.stap, noise_level=noise))
+                S = model.steering(look, nu)
+                if method.adaptive:
+                    ys, _ = run_adaptive_frames({"total": sn}, sn, method, S, nu, tests, tb, valid,
+                                               (a.num_training or [cc.stap.num_training])[0], cc.stap.num_guard,
+                                               cc.stap.training_frames, np.flatnonzero(lost[lo:hi]).tolist(),
+                                               np if xp is None else xp, precision, a.frame_batch, keep=keep)
+                    y = ys["total"]
+                    y = y.get() if hasattr(y, "get") else y
+                else:
+                    y = sn[tests][:, tb] @ method.weights(None, S, nu).W.conj()
+                planes.append(np.abs(y) ** 2)
+            powers = np.stack(planes, axis=1)
+            for i, fr in enumerate(tests):
+                frame = fr + lo
+                detections = replay_peaks(powers[i], ra.range_m[tb], velocities, a.live_beams,
+                                          a.live_pfa, a.cfar_ref, a.cfar_guard)
+                for d in tracker.update(frame, detections):
+                    vr = d["radial_unwrapped_mps"]
+                    absolute = vr + float(ego["speed_mps"][frame]) * math.cos(math.radians(d["angle_deg"])) if (
+                        ego["reliable"][frame] and vr is not None) else None
+                    d.update(frame=frame, method=name, time_s=frame * a.frame_period,
+                             ego_mps=float(ego["speed_mps"][frame]) if ego["reliable"][frame] else None,
+                             world_radial_mps=absolute, motion=("unknown" if absolute is None else
+                             "stationary-compatible" if abs(absolute) < 3 else "moving-candidate"))
+                    all_rows.append(d)
+            used += len(tests)
+        counts[name] = used
+    fields = ["frame", "time_s", "method", "track_id", "track_hits", "confirmed", "range_m", "angle_deg",
+              "radial_wrapped_mps", "radial_unwrapped_mps", "ego_mps", "world_radial_mps", "motion", "cfar_ratio_db"]
+    for filename, rows in (("detections.csv", all_rows), ("candidate_tracks.csv", [r for r in all_rows if r["confirmed"]])):
+        with (folder / filename).open("w", newline="") as f:
+            writer = csv.DictWriter(f, fieldnames=fields)
+            writer.writeheader()
+            writer.writerows(rows)
+    summary = {"input": str(path), "frames": len(cube), "non_corrupt": int((~lost).sum()),
+               "corrupt": int(lost.sum()), "frames_processed_by_method": counts,
+               "detections": len(all_rows), "confirmed_track_observations": sum(r["confirmed"] for r in all_rows),
+               "injected_cars": False, "injected_clutter": False, "offline": True,
+               "warning": "candidate tracks, not verified cars; no real-car precision/recall without labels; Pfa is per cell"}
+    (folder / "summary.json").write_text(json.dumps(summary, indent=2))
+    print(f"[replay] {Path(path).name}: {summary} -> {folder}")
+    return summary
 
 
 if __name__ == "__main__":

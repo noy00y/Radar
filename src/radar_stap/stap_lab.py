@@ -332,6 +332,21 @@ def evaluate(snaps: dict, model, methods: dict, direction, nu_grid, test_frames,
     return by_scale if target_scales is not None else by_scale[1.0]
 
 
+def per_frame_cells(truth_cells, n_frames: int) -> np.ndarray:
+    """(targets, frames, 3) int array (test bin or -1, Doppler index, scored 0/1). Accepts the static
+    form [(bin, doppler), ...] (same cell in every frame, always scored) or that array itself
+    (moving traffic, radar_stap.traffic.traffic_cells)."""
+    a = np.asarray(truth_cells)
+    if a.ndim == 3:
+        if a.shape[1] != n_frames:
+            raise ValueError(f"per-frame truth cells cover {a.shape[1]} frames, the outputs {n_frames}")
+        return a.astype(int)
+    a = a.reshape(-1, 2).astype(int)
+    out = np.ones((a.shape[0], n_frames, 3), int)
+    out[:, :, :2] = a[:, None, :]
+    return out
+
+
 def _score_method(out, meth, xp, model, D, J, vel, sig_n, sig_c, t_w, n_frames, n_bins, num_training,
                   training_frames, sinr_required_db, truth_cells, cfar_ref, cfar_guard, cfar_pfas, real_object_pfa):
     """All metrics of one method from its filtered outputs (frames, bins, J) per component; the
@@ -344,7 +359,8 @@ def _score_method(out, meth, xp, model, D, J, vel, sig_n, sig_c, t_w, n_frames, 
     P_c = host(xp.mean(xp.abs(g["clutter"]) ** 2, axis=(0, 1)))
     loss = sig_n / (D * P_int)
     IF = (sig_c + sig_n) / P_int
-    CA = sig_c / P_c
+    # no added clutter ('real' baseline): clutter attenuation is undefined -> NaN, without a 0/0 warning
+    CA = np.divide(sig_c, P_c, out=np.full_like(P_c, np.nan), where=P_c > 0)
     notch = int(np.argmin(loss))
     dv = float(abs(vel[1] - vel[0]))
     mdv, blind = {}, {}
@@ -366,19 +382,26 @@ def _score_method(out, meth, xp, model, D, J, vel, sig_n, sig_c, t_w, n_frames, 
         "weight_seconds_per_bin": t_w / (n_frames * n_bins) if meth.adaptive else 0.0,
         "complexity_macs_per_bin": float(meth.complexity(D, num_training * training_frames, J)),
     }
-    if not truth_cells:
+    if truth_cells is None or len(truth_cells) == 0:
         return res
     shape = g["total"].shape
     z = xp.abs(g["total"]) ** 2 / xp.asarray(P_int)[None, None]
-    tmask = xp.zeros(shape, bool)
-    excl = xp.zeros(shape, bool)
     dw_ex = max(2, int(round(2 * J / model.num_loops)))
-    for (ib, jd) in truth_cells:
-        tmask[:, ib, jd] = True
-        # a target's echo spans +-2 bins in range and +-2 Doppler RESOLUTION cells (J / num_loops
-        # grid steps each): none of that may count as a false alarm or as target-free
-        dop = xp.asarray(np.isin(np.arange(J), (np.arange(jd - dw_ex, jd + dw_ex + 1) % J)))
-        excl[:, max(ib - 2, 0):ib + 3, :] |= dop[None, None]
+    pf = per_frame_cells(truth_cells, shape[0])  # (targets, frames, 3): test bin (-1 absent), Doppler, scored
+    tm, ex, tr = np.zeros(shape, bool), np.zeros(shape, bool), np.zeros(shape, bool)
+    jj = np.arange(J)
+    for k in range(pf.shape[0]):
+        for f in range(shape[0]):
+            ib, jd, scored = (int(v) for v in pf[k, f])
+            if ib < 0:
+                continue
+            # a target's echo spans +-2 bins in range and +-2 Doppler RESOLUTION cells (J / num_loops
+            # grid steps each): none of that may count as a false alarm or as target-free
+            ex[f, max(ib - 2, 0):ib + 3, :] |= np.isin(jj, np.arange(jd - dw_ex, jd + dw_ex + 1) % J)[None]
+            tr[f, max(ib - 2, 0):ib + 3, :] = True
+            if scored:
+                tm[f, ib, jd] = True
+    tmask, excl = xp.asarray(tm), xp.asarray(ex)
     # REAL objects in the recording (e.g. the car ahead) are true detections, not false alarms:
     # find them on the real-data-only output (no injected clutter / cars) with a strict CFAR,
     # grow by +-1 range bin and +-2 Doppler steps, and keep them out of the target-free set
@@ -388,9 +411,7 @@ def _score_method(out, meth, xp, model, D, J, vel, sig_n, sig_c, t_w, n_frames, 
     # filters have high Doppler sidelobes): its whole range rows (+-2 bins) are not target-free;
     # ghosts are reported separately below
     band = excl.copy()
-    trows = xp.zeros(shape, bool)
-    for (ib, _) in truth_cells:
-        trows[:, max(ib - 2, 0):ib + 3, :] = True
+    trows = xp.asarray(tr)
     real &= ~trows
     excl = trows | real
     zt, zn = z[tmask], z[~excl]
@@ -400,8 +421,18 @@ def _score_method(out, meth, xp, model, D, J, vel, sig_n, sig_c, t_w, n_frames, 
     for target_pfa in (1e-3, 1e-2):
         k = np.flatnonzero(pfa <= target_pfa)
         res[f"pd_at_pfa_{target_pfa:g}"] = float(pd[k[0]]) if k.size else None
-    res["per_target_output_sinr_db"] = [float(_db(float(xp.mean(xp.abs(g["targets"][:, ib, jd]) ** 2)) / P_int[jd]))
-                                        for (ib, jd) in truth_cells]
+    # per target (slot): output power summed over its scored frames, binned by the Doppler cell it
+    # was in (so chunks merge exactly: SINR = sum_j power_j / P_int[j] / frames, with the merged P_int)
+    gt = host(xp.abs(g["targets"]) ** 2)
+    pj = np.zeros((pf.shape[0], J))
+    cnt = []
+    for k in range(pf.shape[0]):
+        fs = np.flatnonzero((pf[k, :, 0] >= 0) & (pf[k, :, 2] == 1))
+        cnt.append(int(fs.size))
+        np.add.at(pj[k], pf[k, fs, 1], gt[fs, pf[k, fs, 0], pf[k, fs, 1]])
+    res["per_target_power_by_doppler"], res["per_target_frames"] = pj.tolist(), cnt
+    res["per_target_output_sinr_db"] = [float(_db(float(np.sum(pj[k] / P_int)) / c)) if c else None
+                                        for k, c in enumerate(cnt)]
     T, n_ref = ca_cfar_statistic(xp.abs(g["total"]) ** 2, cfar_ref, cfar_guard, xp)
     Tt, Tn = T[tmask], T[~excl]
     in_notch = xp.broadcast_to(xp.asarray(dist <= max(mdv["5db"], dv))[None, None, :], T.shape)[~excl]
@@ -487,7 +518,7 @@ class EvalAccumulator:
             m["complexity_macs_per_bin"] = e["complexity_macs_per_bin"]
             if "cfar" not in e:
                 continue
-            c, cl = e["cfar"], [tuple(x) for x in cells[name]]
+            c = e["cfar"]
             ts, ec = c["target_samples"], c["empty_cells"]
             acc("target_samples", ts)
             acc("empty_cells", ec)
@@ -496,11 +527,14 @@ class EvalAccumulator:
             acc("croc_pd", ts * np.asarray(e["cfar_roc"]["pd"]))
             acc("croc_pfa", ec * np.asarray(e["cfar_roc"]["pfa"]))
             m["roc_threshold"], m["croc_threshold"] = e["roc"]["threshold"], e["cfar_roc"]["threshold"]
-            acc("target_power", n * 10 ** (np.asarray(e["per_target_output_sinr_db"]) / 10) * P_int[[jd for _, jd in cl]])
+            acc("target_power_j", e["per_target_power_by_doppler"])  # per target slot, per Doppler cell
+            acc("target_frames", e["per_target_frames"])
             acc("notch_frac", n * c["notch_cell_fraction"])
             acc("real_frac", n * c["real_object_cell_fraction"])
             m["cfar_cfg"] = {k: c[k] for k in ("num_ref", "num_guard", "exclusion_doppler_bins")}
-            m["cells"] = [list(x) for x in cl]
+            cl = np.asarray(cells[name])
+            if cl.ndim == 2:  # fixed cars: same cells every chunk (moving traffic: per frame, not kept)
+                m["cells"] = cl.tolist()
             for pf, d in c.items():
                 if not isinstance(d, dict):
                     continue
@@ -559,8 +593,9 @@ class EvalAccumulator:
                 for tp in (1e-3, 1e-2):
                     k = np.flatnonzero(rpfa <= tp)
                     r[f"pd_at_pfa_{tp:g}"] = float(rpd[k[0]]) if k.size else None
-                r["per_target_output_sinr_db"] = [float(_db(p / n / P_int[jd]))
-                                                  for p, (_, jd) in zip(m["target_power"], m["cells"])]
+                r["per_target_output_sinr_db"] = [float(_db(float(np.sum(np.asarray(pw) / P_int)) / c)) if c else None
+                                                  for pw, c in zip(m["target_power_j"], m["target_frames"])]
+                r["per_target_frames"] = [int(c) for c in m["target_frames"]]
                 grid = np.asarray(m["croc_threshold"])
                 cpd, cpfa = np.asarray(m["croc_pd"]) / ts, np.asarray(m["croc_pfa"]) / ec
                 r["cfar_roc"] = {"threshold": grid.tolist(), "pd": cpd.tolist(), "pfa": cpfa.tolist()}

@@ -134,8 +134,12 @@ def windowed_speed(score: np.ndarray, speeds: np.ndarray, lost: np.ndarray, n: i
     sc = np.where(lost[:, None], 0.0, score)
     w = (~lost).astype(float)
     k = np.ones(n)
-    num = np.stack([np.convolve(sc[:, j], k, mode="same") for j in range(sc.shape[1])], axis=1)
-    den = np.maximum(np.convolve(w, k, mode="same"), 1.0)[:, None]
+    # numpy's 'same' returns max(F, n), not F, for short clips. Centre-crop the FULL
+    # convolution explicitly so even a one-frame recording keeps exactly one label.
+    start = (n - 1) // 2
+    conv = lambda x: np.convolve(x, k, mode="full")[start:start + len(w)]
+    num = np.stack([conv(sc[:, j]) for j in range(sc.shape[1])], axis=1)
+    den = np.maximum(conv(w), 1.0)[:, None]
     S = num / den
     best = np.argmax(S, axis=1)
     return speeds[best], S[np.arange(S.shape[0]), best] - np.median(S, axis=1)
@@ -158,7 +162,7 @@ def label_frames(lost: np.ndarray, speed_win: np.ndarray, contrast_win: np.ndarr
             "near_wrap_threshold_mps": float(wrap_mps)}
 
 
-def scan_file(path, cc, chunk_frames: int = 500, log=print) -> dict:
+def scan_file(path, cc, chunk_frames: int = 500, log=print, speed_v2: bool = False, frame_period_s=0.02) -> dict:
     """Integrity + ego speed + labels for every frame of one capture file."""
     fmt = dataclasses.replace(cc.adc_format, num_frames=None)
     cube, rep = cm.load_capture_file(str(path), fmt, True, None)
@@ -172,8 +176,20 @@ def scan_file(path, cc, chunk_frames: int = 500, log=print) -> dict:
     sw, co = windowed_speed(sc, est.speeds, lost)
     dbin = float(np.mean(np.diff(est._vgrid))) * (cc.processing.doppler_nfft / cc.adc_format.chirps_per_frame)
     lab = label_frames(lost, sw, co, est.vmax, dbin, cc.stap.training_frames)
+    estimator_name = "ridge_v1"
+    if speed_v2:
+        from .ego_speed import EgoSpeed, estimate
+
+        ee = EgoSpeed(cc, frame_period_s=frame_period_s)
+        rr = estimate(cube, cc, lost, chunk_frames=min(chunk_frames, 300), est=ee, log=log)
+        sp, sw, co = rr["speed_mps"], rr["speed_mps"], rr["contrast"]
+        lab = label_frames(lost, sw, co, est.vmax, dbin, cc.stap.training_frames)
+        lab["speed_unreliable"] |= ~rr["reliable"]
+        lab["label"][lab["speed_unreliable"] & ~lost] = "speed_unknown"
+        estimator_name = rr["estimator"]
     log(f"[frames] {path}: {cube.shape[0]} frames, corrupt {int(lost.sum())}")
     return {"file": str(path), "num_frames": int(cube.shape[0]), "decode_warnings": list(rep.warnings),
+            "speed_estimator": estimator_name,
             "vmax_mps": float(est.vmax), "doppler_resolution_mps": dbin,
             "near_wrap_threshold_mps": lab["near_wrap_threshold_mps"],
             "lost_chirp": lost, "max_zero_fraction": zmax, "speed_raw_mps": sp, "contrast_win_db": co,
