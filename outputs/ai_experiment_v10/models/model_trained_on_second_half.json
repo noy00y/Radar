@@ -1,0 +1,91 @@
+{
+ "held_back": "bin11_Raw_0",
+ "threshold": 0.37277556562306674,
+ "gip_threshold_db": 2.5546875,
+ "ai": {
+  "cars_caught": 0.7629722222222223,
+  "carfree_removed": 0.05
+ },
+ "gip_tuned": {
+  "cars_caught": 0.17905555555555555,
+  "carfree_removed": 0.049965277777777775
+ },
+ "gip": {
+  "cars_caught": 0.31116666666666665,
+  "carfree_removed": 0.10159722222222223
+ },
+ "by_car_strength": {
+  "-21": {
+   "ai": {
+    "cars_caught": 0.7506666666666667,
+    "carfree_removed": 0.05339583333333333
+   },
+   "gip_tuned": {
+    "cars_caught": 0.17295833333333333,
+    "carfree_removed": 0.0524375
+   },
+   "gip": {
+    "cars_caught": 0.2971666666666667,
+    "carfree_removed": 0.10527083333333333
+   }
+  },
+  "-18": {
+   "ai": {
+    "cars_caught": 0.7643333333333333,
+    "carfree_removed": 0.049770833333333334
+   },
+   "gip_tuned": {
+    "cars_caught": 0.17633333333333334,
+    "carfree_removed": 0.049125
+   },
+   "gip": {
+    "cars_caught": 0.30875,
+    "carfree_removed": 0.1008125
+   }
+  },
+  "-15": {
+   "ai": {
+    "cars_caught": 0.7739166666666667,
+    "carfree_removed": 0.04683333333333333
+   },
+   "gip_tuned": {
+    "cars_caught": 0.187875,
+    "carfree_removed": 0.04833333333333333
+   },
+   "gip": {
+    "cars_caught": 0.32758333333333334,
+    "carfree_removed": 0.09870833333333333
+   }
+  }
+ },
+ "by_scenario": {
+  "highway": {
+   "ai": {
+    "cars_caught": 0.763,
+    "carfree_removed": 0.04033333333333333
+   },
+   "gip_tuned": {
+    "cars_caught": 0.16522222222222221,
+    "carfree_removed": 0.026069444444444444
+   },
+   "gip": {
+    "cars_caught": 0.3050833333333333,
+    "carfree_removed": 0.07622222222222222
+   }
+  },
+  "highway_hard": {
+   "ai": {
+    "cars_caught": 0.7629444444444444,
+    "carfree_removed": 0.059666666666666666
+   },
+   "gip_tuned": {
+    "cars_caught": 0.1928888888888889,
+    "carfree_removed": 0.07386111111111111
+   },
+   "gip": {
+    "cars_caught": 0.31725,
+    "carfree_removed": 0.1269722222222222
+   }
+  }
+ }
+}

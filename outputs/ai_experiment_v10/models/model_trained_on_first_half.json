@@ -1,0 +1,91 @@
+{
+ "held_back": "bin5_Raw_0",
+ "threshold": 0.37328484196898487,
+ "gip_threshold_db": 2.4921875,
+ "ai": {
+  "cars_caught": 0.7577083333333333,
+  "carfree_removed": 0.05
+ },
+ "gip_tuned": {
+  "cars_caught": 0.18118055555555557,
+  "carfree_removed": 0.04998611111111111
+ },
+ "gip": {
+  "cars_caught": 0.2991388888888889,
+  "carfree_removed": 0.0989513888888889
+ },
+ "by_car_strength": {
+  "-21": {
+   "ai": {
+    "cars_caught": 0.745375,
+    "carfree_removed": 0.05427083333333333
+   },
+   "gip_tuned": {
+    "cars_caught": 0.17704166666666668,
+    "carfree_removed": 0.05197916666666667
+   },
+   "gip": {
+    "cars_caught": 0.286,
+    "carfree_removed": 0.10197916666666666
+   }
+  },
+  "-18": {
+   "ai": {
+    "cars_caught": 0.758875,
+    "carfree_removed": 0.049041666666666664
+   },
+   "gip_tuned": {
+    "cars_caught": 0.18079166666666666,
+    "carfree_removed": 0.050625
+   },
+   "gip": {
+    "cars_caught": 0.29983333333333334,
+    "carfree_removed": 0.09975
+   }
+  },
+  "-15": {
+   "ai": {
+    "cars_caught": 0.768875,
+    "carfree_removed": 0.0466875
+   },
+   "gip_tuned": {
+    "cars_caught": 0.18570833333333334,
+    "carfree_removed": 0.04735416666666667
+   },
+   "gip": {
+    "cars_caught": 0.3115833333333333,
+    "carfree_removed": 0.095125
+   }
+  }
+ },
+ "by_scenario": {
+  "highway": {
+   "ai": {
+    "cars_caught": 0.7569722222222223,
+    "carfree_removed": 0.041041666666666664
+   },
+   "gip_tuned": {
+    "cars_caught": 0.16783333333333333,
+    "carfree_removed": 0.02836111111111111
+   },
+   "gip": {
+    "cars_caught": 0.2926666666666667,
+    "carfree_removed": 0.075875
+   }
+  },
+  "highway_hard": {
+   "ai": {
+    "cars_caught": 0.7584444444444445,
+    "carfree_removed": 0.058958333333333335
+   },
+   "gip_tuned": {
+    "cars_caught": 0.19452777777777777,
+    "carfree_removed": 0.07161111111111111
+   },
+   "gip": {
+    "cars_caught": 0.3056111111111111,
+    "carfree_removed": 0.12202777777777778
+   }
+  }
+ }
+}

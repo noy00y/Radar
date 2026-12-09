@@ -1,0 +1,108 @@
+{
+ "signature": {
+  "schema": 10,
+  "data": {
+   "seed": 1,
+   "scatterers": 20000,
+   "speed": 30.0,
+   "radar_height": 1.13,
+   "tilt_up_deg": 1.5,
+   "test_range": [
+    10.0,
+    100.0
+   ],
+   "doppler_hypotheses": 64,
+   "chunk_frames": 100,
+   "texture_cell_deg": 30.0,
+   "clutter_range_max": 125.0,
+   "frame_period": 0.02,
+   "cnr_db": [
+    -Infinity,
+    20.0,
+    35.0,
+    50.0
+   ],
+   "target_snr_db": [
+    -21.0,
+    -18.0,
+    -15.0
+   ],
+   "deltas": [
+    1.0,
+    13.0,
+    2.0,
+    18.0,
+    3.0,
+    -10.0,
+    4.0,
+    -6.0,
+    6.0,
+    -4.0,
+    9.0,
+    -2.0
+   ],
+   "cfar_ref": 16,
+   "cfar_guard": 2,
+   "num_training": null,
+   "max_frames": null,
+   "manifest": "outputs/highway/frame_manifest.json",
+   "cars": "traffic",
+   "highway_world": null
+  },
+  "files": [
+   "outputs/highway\\bin0_Raw_0.bin",
+   "outputs/highway\\bin1_Raw_0.bin",
+   "outputs/highway\\bin2_Raw_0.bin",
+   "outputs/highway\\bin3_Raw_0.bin",
+   "outputs/highway\\bin4_Raw_0.bin",
+   "outputs/highway\\bin5_Raw_0.bin",
+   "outputs/highway\\bin6_Raw_0.bin",
+   "outputs/highway\\bin7_Raw_0.bin",
+   "outputs/highway\\bin8_Raw_0.bin",
+   "outputs/highway\\bin9_Raw_0.bin",
+   "outputs/highway\\bin10_Raw_0.bin",
+   "outputs/highway\\bin11_Raw_0.bin"
+  ],
+  "methods": [
+   "mvdr",
+   "nscm",
+   "pc"
+  ],
+  "scenarios": [
+   "highway",
+   "highway_hard"
+  ],
+  "spiky_nu": [
+   0.1
+  ],
+  "stages": [
+   "main",
+   "oracle",
+   "gip"
+  ],
+  "censors": [
+   "gip_tuned",
+   "ai"
+  ],
+  "extra": [],
+  "collect_step": 5,
+  "collect_per_condition": 500
+ },
+ "collect_seconds": 377.2131977081299,
+ "units_done": [
+  "main:bin6_Raw_0",
+  "main:bin0_Raw_0",
+  "main:bin7_Raw_0",
+  "main:bin1_Raw_0",
+  "main:bin8_Raw_0"
+ ],
+ "unit_seconds": {
+  "main": [
+   5276.814630508423,
+   5284.368839979172,
+   5285.403490066528,
+   5255.456638097763,
+   5257.134300231934
+  ]
+ }
+}
