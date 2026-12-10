@@ -1,0 +1,28 @@
+{
+ "frames": 3000,
+ "strengths_db": [
+  -21.0,
+  -18.0,
+  -15.0
+ ],
+ "injected_at_db": -21.0,
+ "cars": "traffic",
+ "targets": {
+  "composition": [
+   "lead",
+   "adjacent",
+   "stopped",
+   "oncoming",
+   "adjacent",
+   "slow",
+   "lead",
+   "adjacent",
+   "stopped",
+   "oncoming",
+   "adjacent",
+   "slow"
+  ],
+  "strength_at_m": 50.0,
+  "note": "new random traffic per chunk (seeded)"
+ }
+}
